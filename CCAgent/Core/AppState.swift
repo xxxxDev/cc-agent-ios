@@ -1,0 +1,456 @@
+import Foundation
+import Network
+import Observation
+import SwiftUI
+
+struct User: Codable, Sendable, Hashable {
+    let id: String
+    let username: String
+    var name: String?
+    let role: String?
+    var language: String?
+    var twoStep: Bool?
+    var isAdmin: Bool { role == "admin" }
+    var displayName: String { name?.isEmpty == false ? name! : username }
+}
+
+private struct AuthReply: Decodable {
+    let user: User?
+    let step: String?
+    let ticket: String?
+    let expiresIn: Double?
+}
+
+enum LoginOutcome: Sendable { case signedIn, needCode(ticket: String) }
+
+/// Who is signed in, and the pieces every screen shares (client, live socket).
+@MainActor @Observable
+final class AppState {
+    enum Phase: Equatable { case checking, signedOut, signedIn }
+
+    private(set) var config: ServerConfig
+    private(set) var client: APIClient
+    var phase: Phase = .checking
+    var user: User? {
+        // Another person (or nobody) signed in: nobody's half-written messages carry over (agent-chat.js drafts.clear()).
+        didSet { if oldValue?.id != user?.id { ComposerDrafts.shared.clear(); PendingSends.shared.byId = [:]; handOff = [:]; Recording.shared.clear(); dropAdmin(); adminShowing = adminPicked } }
+    }
+    var serverBuild: String?
+    var liveConnected = false
+    /// Bumped on every /live "changed"; screens refetch when it moves.
+    var changeTick = 0
+    /// Unread messages across the agents, for the Agents tab's badge.
+    var unreadTotal = 0
+    /// Pages open in each tab that cover the tab bar (a chat); the bar shows at the tab's 0.
+    var tabBarHidden: [String: Int] = [:]
+    /// The terminal colours were changed in Admin: open terminals take them.
+    var terminalThemeTick = 0
+    /// The sidebar's lit row tapped again: one page back in that tab (App.vue selectTab).
+    struct Retap: Equatable { let tab: String; let n: Int }
+    var retap: Retap?
+    /// The same at a tab's first page: it scrolls to its top.
+    var toTop: Retap?
+    /// An agent whose chat a tag asked to open (a tap on @name in a bubble); the Agents stack pushes it.
+    var openChat: String?
+    /// Files for an agent's box, by its id (a diagnostics report handed to it).
+    var handOff: [String: [URL]] = [:]
+    /// A group a tag asked to open (an @group in a bubble).
+    var openGroup: String?
+    // MARK: the two tabs of their own (agentsSide.js, settingsSide.js, adminCounts.js)
+
+    /// Group chats, and the admin's pages, as a tab of their own (外觀 on the Admin page). Kept on
+    /// this device too, so the menu opens as it was left.
+    var groupsTab = UserDefaults.standard.bool(forKey: "groupsTab") { didSet { UserDefaults.standard.set(groupsTab, forKey: "groupsTab") } }
+    var adminTab = UserDefaults.standard.bool(forKey: "adminTab") { didSet { UserDefaults.standard.set(adminTab, forKey: "adminTab") } }
+    func takeTabs(groups: Bool?, admin: Bool?) {
+        if let groups, groups != groupsTab { groupsTab = groups }
+        if let admin, admin != adminTab { adminTab = admin }
+    }
+    var ownGroupsTab: Bool { user?.isAdmin == true && groupsTab }
+    var ownAdminTab: Bool { user?.isAdmin == true && adminTab }
+    /// Group chats open from the button beside the Agents search.
+    var groupsInAgents: Bool { user?.isAdmin == true && !groupsTab }
+    /// On a computer they take the Agents page's place; on a phone they are pushed over it.
+    var agentsOnGroups = false
+    var groupsShowing: Bool { wide && groupsInAgents && agentsOnGroups }
+    /// The groups page has a stack of its own, which opens a room; otherwise the Agents stack does.
+    var groupsApart: Bool { ownGroupsTab || (wide && groupsInAgents) }
+    /// The pages open in each tab, for the tab made anew when the window turns to or from a
+    /// computer's layout, or the sixth tab comes or goes (KeepsPages).
+    @ObservationIgnored var kept: [String: Any] = [:]
+    /// The Settings tab shows its Admin side. The side picked is where the tab opens, on this
+    /// device for this account; one an address opened is not remembered.
+    var adminShowing = false
+    private var sideKey: String { "settingsSide:" + (user?.id ?? "") }
+    var adminPicked: Bool { user?.isAdmin == true && !adminTab && UserDefaults.standard.string(forKey: sideKey) == "admin" }
+    func pickSide(admin: Bool) {
+        UserDefaults.standard.set(admin ? "admin" : "settings", forKey: sideKey)
+        adminShowing = admin
+    }
+    /// What the Admin page shows, kept while it goes from one tab to the other.
+    var adminPrefs: JSONValue = .object([:])
+    var adminPrefsLoaded = false
+    var adminUsage: JSONValue?
+    /// How far down the Admin page was when it was moved by its own switch.
+    var adminScroll: CGFloat?
+    /// What waits for an admin: scope reports and diagnostics not handled yet.
+    var openReports = 0
+    var openDiagnostics = 0
+    var adminWaiting: Int { openReports + openDiagnostics }
+    func loadAdminCounts() async {
+        guard let me = user, me.isAdmin else { return }
+        struct R: Decodable { @Lenient var reports: [JSONValue]? }
+        func open(_ r: R?) -> Int? { r.map { ($0.reports ?? []).filter { $0["status"]?.string == "open" }.count } }
+        let a = open(try? await client.get("access-reports")), b = open(try? await client.get("diagnostic-reports"))
+        guard user?.id == me.id else { return }
+        if let a { openReports = a }
+        if let b { openDiagnostics = b }
+    }
+    /// Another person (or nobody) signed in: nothing of the Admin page carries over.
+    private func dropAdmin() {
+        adminPrefs = .object([:]); adminPrefsLoaded = false; adminUsage = nil; adminScroll = nil
+        openReports = 0; openDiagnostics = 0; agentsOnGroups = false; kept = [:]
+    }
+
+    /// A tab a ccagent:// address asked for.
+    var openTab: String?
+    /// An address that came before anyone was signed in.
+    var waitingLink: AppLink?
+    func follow(_ link: AppLink) {
+        guard phase == .signedIn else { waitingLink = link; return }
+        waitingLink = nil
+        switch link {
+        case .agent(let id): openChat = id
+        case .group(let id): openGroup = id
+        case .tab(let t): openTab = t
+        }
+    }
+    // MARK: the computer layout (iPad, Mac): App.vue DESKTOP, listDetail.js, sidebarState.js
+
+    /// The window's width; set by MainTabs.
+    var windowWidth: CGFloat = 0
+    /// 1024 and up: the sidebar in place of the tab bar, side panels, the terminal beside the chat.
+    var wide: Bool { windowWidth >= 1024 }
+    /// The sidebar folded by hand to its icon rail (default off).
+    var sidebarFolded = UserDefaults.standard.bool(forKey: "cc-agent-sidebar-folded") {
+        didSet { UserDefaults.standard.set(sidebarFolded, forKey: "cc-agent-sidebar-folded") }
+    }
+    /// 自動收合電腦版選單: kept folded, opening over the page under the pointer (default on).
+    var sidebarAuto = UserDefaults.standard.object(forKey: "cc-agent-sidebar-auto") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(sidebarAuto, forKey: "cc-agent-sidebar-auto") }
+    }
+    /// The page keeps only the rail's room.
+    var sidebarRail: Bool { sidebarAuto || sidebarFolded }
+    /// 清單在左、聊天在右 (default on).
+    var listDetailOn = UserDefaults.standard.object(forKey: "cc-agent-list-detail") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(listDetailOn, forKey: "cc-agent-list-detail") }
+    }
+    /// The split view is showing (it keeps its own layout).
+    var splitOpen = false
+    /// 1280 and up with the setting on: the list in a column beside what is open.
+    var listDetailActive: Bool { listDetailOn && windowWidth >= Self.listDetailWidth && !splitOpen }
+    /// The narrowest window that shows the list beside what is open.
+    static let listDetailWidth: CGFloat = 1280
+    /// The list column's width dragged at its edge; nil is the built-in clamp(380, 28vw, 420).
+    var listColumnSet: CGFloat? = {
+        let n = UserDefaults.standard.double(forKey: "cc-agent-list-column")
+        return n >= 260 && n <= 640 ? n : nil
+    }() {
+        didSet { if let w = listColumnSet { UserDefaults.standard.set(Double(w), forKey: "cc-agent-list-column") } else { UserDefaults.standard.removeObject(forKey: "cc-agent-list-column") } }
+    }
+    /// The width the page beside the sidebar has.
+    var pageWidth: CGFloat { wide ? windowWidth - (sidebarRail ? 72 : 260) : windowWidth }
+
+    /// The largest file the server takes (agentPreferences.js uploadMaxBytes).
+    var uploadMaxBytes = 99 * 1024 * 1024
+    /// The glass menu showing over everything (GlassDropdown.vue), if any.
+    var glassMenu: GlassMenuState?
+    /// The toast over the tab bar (f7.toast); set with say(_:).
+    var toast: String?
+    /// A layer over the whole app, navbar included (a bubble's long-press menu).
+    var cover: AnyView?
+    @ObservationIgnored private var live: LiveSocket?
+    @ObservationIgnored private var fallbackPoll: Task<Void, Never>?
+    @ObservationIgnored var currentView: String?
+
+    /// False until an address is given: the sign-in page asks for it first.
+    private(set) var hasServer: Bool
+
+    init(config: ServerConfig? = .load()) {
+        // Until an address is given nothing is sent: bootstrap stops at the sign-in page.
+        let c = config ?? ServerConfig(baseURL: URL(string: "about:blank")!)
+        self.config = c
+        self.client = APIClient(config: c)
+        hasServer = config != nil
+    }
+
+    var keychainAccount: String { config.origin }
+
+    /// Another server: the old one's session ends there (best effort) and nothing of it stays
+    /// on this device, its Keychain items and the attachments read from it included.
+    func setServer(_ url: URL) async {
+        let next = ServerConfig(baseURL: url)
+        if hasServer, next.origin != config.origin {
+            signIns += 1
+            if client.sessionCookie != nil {
+                var r = client.makeRequest("POST", "auth/logout", body: Data("{}".utf8))
+                r.timeoutInterval = 8
+                _ = try? await client.send(r, retries: 0)
+            }
+            Keychain.delete(account: "loginKey " + config.origin)
+            forgetSession()
+        }
+        stopLive()
+        config = next
+        config.save()
+        hasServer = true
+        client = APIClient(config: config)
+        user = nil
+        phase = .checking
+        Task { await bootstrap() }
+    }
+
+    // MARK: sign-in
+
+    /// The server could not be reached while the app shows the account it last saw signed in;
+    /// a note above the page says so until a check gets through (auth.js connectionTrouble).
+    var connectionTrouble = false
+    @ObservationIgnored private var checking: Task<Void, Never>?
+    @ObservationIgnored private var nap: Task<Void, Never>?
+    @ObservationIgnored private var path: NWPathMonitor?
+
+    /// The account this device last saw signed in (the server's public fields, no token), so a
+    /// start with no network opens the app with it; only the server saying so (401/403) or
+    /// signing out forgets it (auth.js remember).
+    private var rememberKey: String { "cc-agent-signed-in " + config.origin }
+    private func remember(_ u: User?) {
+        if let u, let d = try? JSONEncoder().encode(u) { UserDefaults.standard.set(d, forKey: rememberKey) } else { UserDefaults.standard.removeObject(forKey: rememberKey) }
+    }
+    private var remembered: User? { UserDefaults.standard.data(forKey: rememberKey).flatMap { try? JSONDecoder().decode(User.self, from: $0) } }
+
+    /// GET /auth/verify; only 401/403 means signed out (the PWA's rule, js/auth.js verifyAuth).
+    /// One check at a time.
+    func bootstrap() async {
+        guard hasServer else { phase = .signedOut; return }
+        watchNetwork()
+        if checking == nil { checking = Task { await check(); checking = nil } }
+        await checking?.value
+    }
+
+    /// A device that remembers an account opens the app with it at once and checks behind it;
+    /// while checks fail the note shows and they keep being asked, 1 s doubling to 8 s. Only a
+    /// device never signed in waits on the start page, and after 90 s shows the sign-in.
+    /// Signing out or in while a check is on its way: its answer is the old session's, asked again.
+    private func check() async {
+        if let saved = Keychain.load(account: keychainAccount) { client.restoreSession(saved) }
+        guard client.sessionCookie != nil else { phase = .signedOut; return }
+        var shown = phase == .signedIn
+        if !shown, let u = remembered {
+            user = u
+            if let lang = u.language, !lang.isEmpty { UserDefaults.standard.set(lang == "en" ? "en" : "zh-TW", forKey: "language") }
+            phase = .signedIn; startLive(); shown = true
+        }
+        let deadline = Date().addingTimeInterval(90)
+        var wait = 1.0
+        while true {
+            let sent = signIns
+            do {
+                let r: AuthReply = try await client.get("auth/verify", timeout: 8)
+                if sent != signIns { continue }
+                connectionTrouble = false
+                // Signed out while this check was on its way: its answer does not sign back in.
+                if shown && phase != .signedIn { return }
+                if let u = r.user { signedIn(u) } else { remember(nil); user = nil; phase = .signedOut }
+                return
+            } catch let e as APIError where e.status == 401 || e.status == 403 {
+                if sent != signIns { continue }
+                connectionTrouble = false
+                forgetSession(); user = nil; phase = .signedOut; return
+            } catch {
+                if sent != signIns { continue }
+                if shown {
+                    if phase != .signedIn { connectionTrouble = false; return }
+                    connectionTrouble = true
+                } else if Date().addingTimeInterval(wait) > deadline { phase = .signedOut; return }
+                else { phase = .checking }
+                let t = Task { _ = try? await Task.sleep(for: .seconds(wait)) }
+                nap = t; await t.value; nap = nil
+                wait = min(wait * 2, 8)
+            }
+        }
+    }
+
+    /// The device lost or got back its network: say so at once, and check again (back online,
+    /// without waiting out the pause between checks).
+    private func watchNetwork() {
+        guard path == nil else { return }
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] p in
+            let up = p.status == .satisfied
+            Task { @MainActor in
+                guard let self, self.phase == .signedIn, self.user != nil else { return }
+                if !up { self.connectionTrouble = true; Task { await self.bootstrap() } }
+                else if self.connectionTrouble { self.nap?.cancel(); Task { await self.bootstrap() } }
+            }
+        }
+        m.start(queue: .main)
+        path = m
+    }
+
+    @ObservationIgnored private var rechecking = false
+    /// One quiet ask with the kept session; the sign-in page stays unless it answers.
+    private func recheck() async {
+        if let saved = Keychain.load(account: keychainAccount) { client.restoreSession(saved) }
+        do {
+            let r: AuthReply = try await client.get("auth/verify", timeout: 8)
+            if let u = r.user, phase == .signedOut { signedIn(u) }
+        } catch let e as APIError where e.status == 401 || e.status == 403 {
+            forgetSession()
+        } catch {}
+    }
+
+    func login(username: String, password: String) async throws -> LoginOutcome {
+        await client.ensureCSRF()
+        let r: AuthReply = try await client.call("POST", "auth/login", json: ["username": username, "password": password])
+        if r.step == "code", let t = r.ticket { return .needCode(ticket: t) }
+        guard let u = r.user else { throw APIError(status: 0, message: L.t("登入回應缺少使用者", "Sign-in reply had no user"), code: nil, retryAfter: nil, body: nil) }
+        signedIn(u)
+        return .signedIn
+    }
+
+    func submitCode(ticket: String, code: String) async throws {
+        let r: AuthReply = try await client.call("POST", "auth/login/code", json: ["ticket": ticket, "code": code])
+        guard let u = r.user else { throw APIError(status: 0, message: L.t("登入回應缺少使用者", "Sign-in reply had no user"), code: nil, retryAfter: nil, body: nil) }
+        signedIn(u)
+    }
+
+    // QR sign-in, the login page's side (qrLogin.js): a request shown as a code, asked about until a phone answers.
+    struct QRSignIn: Decodable { let id: String; let poll: String; let code: String?; let expiresIn: Int }
+    func startQR(username: String) async throws -> QRSignIn {
+        await client.ensureCSRF()
+        return try await client.call("POST", "auth/qr/start", json: username.isEmpty ? [:] : ["username": username])
+    }
+    /// approved (and signed in), denied, expired, unknown or waiting.
+    func pollQR(_ q: QRSignIn) async throws -> String {
+        struct Reply: Decodable { let status: String; let user: User? }
+        let (d, _) = try await client.send(client.makeRequest("GET", "auth/qr/poll", query: ["id": q.id], headers: ["X-QR-Poll": q.poll]))
+        let r: Reply = try client.decode(d)
+        if r.status == "approved", let u = r.user { signedIn(u) }
+        return r.status
+    }
+
+    func logout() async {
+        signIns += 1
+        _ = try? await client.call("POST", "auth/logout")
+        // Signing out on the phone unbinds it on the server: its login key is no good any more.
+        Keychain.delete(account: "loginKey " + config.origin)
+        forgetSession()
+        user = nil
+        phase = .signedOut
+    }
+
+    private func signedIn(_ u: User) {
+        signIns += 1
+        user = u
+        // The language follows the account (auth.js): another one signed in, or changed elsewhere.
+        if let lang = u.language, !lang.isEmpty { UserDefaults.standard.set(lang == "en" ? "en" : "zh-TW", forKey: "language") }
+        if let c = client.sessionCookie { Keychain.save(c, account: keychainAccount) }
+        remember(u)
+        phase = .signedIn
+        startLive()
+    }
+
+    private func forgetSession() {
+        remember(nil)
+        connectionTrouble = false
+        stopLive()
+        Keychain.delete(account: keychainAccount)
+        client.clearCookies()
+        PreviewFile.clearCache()
+    }
+
+    /// A request came back 401: the session ended elsewhere.
+    /// Asked once more first (auth.js verifyAuth): one refused answer alone does not sign out.
+    func sessionEnded() {
+        guard phase == .signedIn, !verifying else { return }
+        verifying = true
+        let mine = signIns
+        Task {
+            defer { verifying = false }
+            do {
+                let r: AuthReply = try await client.get("auth/verify", timeout: 8)
+                // Signed out, or in again, meanwhile: this answer is the old sign-in's.
+                guard mine == signIns, phase == .signedIn else { return }
+                if let u = r.user { user = u; remember(u); if live?.isConnected != true { try? await Task.sleep(for: .seconds(2)); if phase == .signedIn, mine == signIns { startLive() } }; return }
+            } catch let e as APIError where e.status == 401 || e.status == 403 {
+            } catch { return }
+            guard mine == signIns, phase == .signedIn else { return }
+            forgetSession(); user = nil; phase = .signedOut
+        }
+    }
+    @ObservationIgnored private var verifying = false
+    @ObservationIgnored private var signIns = 0
+
+    // MARK: live updates
+
+    func startLive() {
+        stopLive()
+        let s = LiveSocket(client: client)
+        s.onEvent = { [weak self] ev in
+            guard let self else { return }
+            switch ev {
+            case .changed: self.changeTick &+= 1
+            case .version(let b): self.serverBuild = b
+            case .connected(let b): self.liveConnected = true; if let b { self.serverBuild = b }
+            case .signedOut: self.sessionEnded()
+            }
+        }
+        live = s
+        s.start()
+        if let v = currentView { s.view(v) }
+        fallbackPoll = Task { [weak self] in
+            var waited = 0.0, beat = 0.0
+            while !Task.isCancelled {
+                // Without the socket every 1.2 s, with it once in 20 s regardless (agent-chat.js tick).
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard let self, !Task.isCancelled else { return }
+                self.liveConnected = self.live?.isConnected ?? false
+                waited += 1.2
+                // The server forgets who is watching after 5 s (agent-chat.js tick: every 2 s).
+                beat += 1.2
+                if self.liveConnected, beat >= 2, let v = self.currentView { beat = 0; self.live?.view(v) }
+                guard !self.liveConnected || waited >= 20, !self.client.reading else { continue }
+                waited = 0
+                self.changeTick &+= 1
+            }
+        }
+    }
+
+    func stopLive() {
+        live?.stop(); live = nil
+        fallbackPoll?.cancel(); fallbackPoll = nil
+        liveConnected = false
+    }
+
+    /// Which agent or group is on screen (marks read, holds back pushes for it).
+    func viewing(_ id: String?) {
+        currentView = id
+        live?.view(id)
+    }
+
+    func scenePhase(_ p: ScenePhase) {
+        // On the sign-in page after the server could not be reached: coming back asks again with
+        // the kept session, as the PWA does when it is opened again.
+        if phase == .signedOut, p == .active, !rechecking, Keychain.load(account: keychainAccount) != nil {
+            rechecking = true
+            Task { await recheck(); rechecking = false }
+            return
+        }
+        guard phase == .signedIn else { return }
+        switch p {
+        case .active: startLive(); changeTick &+= 1
+        case .background: stopLive()
+        default: break
+        }
+    }
+}

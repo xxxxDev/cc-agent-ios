@@ -1,0 +1,174 @@
+import SwiftUI
+import WebKit
+import ObjectiveC
+
+/// The terminal's screen: xterm.js (the PWA's own, bundled: Resources/Terminal) in a web view
+/// that reaches nothing outside. The app's TerminalSocket feeds it; what is typed comes back.
+@MainActor @Observable
+final class TerminalScreen: NSObject, WKScriptMessageHandler {
+    /// Whether the terminal's text field has the keyboard.
+    private(set) var focused = false
+    private(set) var background = Color(hex: 0x121212)
+    @ObservationIgnored private(set) var size: (cols: Int, rows: Int)?
+    @ObservationIgnored var onInput: ((String) -> Void)?
+    @ObservationIgnored var onFiles: (([URL]) -> Void)?
+    /// One of the pasted files could not be kept (its name).
+    @ObservationIgnored var onFilesUnread: (() -> Void)?
+    /// Whether a file pasted here goes to the terminal (an agent's).
+    @ObservationIgnored var takesFiles = false { didSet { if ready, takesFiles != oldValue { call("cc.files(on)", ["on": takesFiles]) } } }
+    @ObservationIgnored var onSize: ((Int, Int) -> Void)?
+    @ObservationIgnored private var ready = false
+    @ObservationIgnored private var queued: [String] = []
+    @ObservationIgnored private var theme: JSONValue?
+    @ObservationIgnored private var claude = false
+    @ObservationIgnored let webView: WKWebView
+
+    init(claude: Bool) {
+        TerminalKeyboard.allowFocusFromApp()
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.suppressesIncrementalRendering = false
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 600), configuration: config)
+        wv.isOpaque = false
+        wv.backgroundColor = UIColor(red: 0x12 / 255, green: 0x12 / 255, blue: 0x12 / 255, alpha: 1)
+        wv.scrollView.backgroundColor = wv.backgroundColor
+        wv.scrollView.isScrollEnabled = false
+        wv.scrollView.bounces = false
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.allowsLinkPreview = false
+        webView = wv
+        self.claude = claude
+        super.init()
+        config.userContentController.add(WeakHandler(self), name: "term")
+        if let page = Bundle.main.url(forResource: "terminal", withExtension: "html") {
+            wv.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        }
+        TerminalKeyboard.hideAccessoryBar(in: wv)
+    }
+
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let m = message.body as? [String: Any], let type = m["type"] as? String else { return }
+        switch type {
+        case "ready":
+            ready = true
+            if let c = m["cols"] as? Int, let r = m["rows"] as? Int { size = (c, r) }
+            call("cc.claude(on)", ["on": claude])
+            call("cc.files(on)", ["on": takesFiles])
+            // A file dragged here is the app's, not the page's.
+            for v in webView.scrollView.subviews { for i in v.interactions where i is UIDropInteraction { v.removeInteraction(i) } }
+            if let theme { applyTheme(theme) }
+            for d in queued { call("cc.write(d)", ["d": d]) }
+            queued = []
+        case "input": if let d = m["data"] as? String { onInput?(d) }
+        case "size":
+            if let c = m["cols"] as? Int, let r = m["rows"] as? Int { size = (c, r); onSize?(c, r) }
+        case "files":
+            guard takesFiles else { break }
+            let given = m["files"] as? [[String: Any]] ?? []
+            let urls = given.compactMap { f -> URL? in
+                guard let b = (f["data"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return nil }
+                return TempCopy.write(b, name: f["name"] as? String ?? "file")
+            }
+            if urls.count < given.count { onFilesUnread?() }
+            if !urls.isEmpty { onFiles?(urls) }
+        case "focus": focused = m["on"] as? Bool ?? false
+        default: break
+        }
+    }
+
+    func write(_ data: String) {
+        guard ready else { queued.append(data); return }
+        call("cc.write(d)", ["d": data])
+    }
+    func reset() { queued = []; if ready { call("cc.reset()", [:]) } }
+    func paste(_ text: String, enter: Bool = false) { call("cc.paste(t, e)", ["t": text, "e": enter]) }
+    func focus() { call("cc.focus()", [:]) }
+    func blur() { call("cc.blur()", [:]) }
+    func refresh() { call("cc.refresh()", [:]) }
+
+    /// The computer's own colours ({theme, fontSize} from /preferences/terminal-theme), or
+    /// CC Agent's when nil.
+    func applyTheme(_ t: JSONValue?) {
+        theme = t ?? .null
+        guard ready else { return }
+        let any: Any = t?.any ?? NSNull()
+        Task {
+            let bg = try? await webView.callAsyncJavaScript("return cc.theme(t)", arguments: ["t": any], in: nil, contentWorld: .page) as? String
+            if let bg, let c = Color(css: bg) { background = c; webView.backgroundColor = UIColor(c) }
+        }
+    }
+
+    private func call(_ js: String, _ args: [String: Any]) {
+        webView.callAsyncJavaScript(js, arguments: args, in: nil, in: .page) { _ in }
+    }
+
+    /// The handler holds the screen weakly: the content controller keeps its handlers.
+    private final class WeakHandler: NSObject, WKScriptMessageHandler {
+        weak var target: TerminalScreen?
+        init(_ t: TerminalScreen) { target = t }
+        func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+            MainActor.assumeIsolated { target?.userContentController(c, didReceive: message) }
+        }
+    }
+}
+
+struct TerminalScreenView: UIViewRepresentable {
+    let screen: TerminalScreen
+    func makeUIView(context: Context) -> WKWebView { screen.webView }
+    func updateUIView(_ v: WKWebView, context: Context) {}
+}
+
+extension Color {
+    /// "#rrggbb" or "#rgb" as the terminal theme writes its colours.
+    init?(css: String) {
+        var s = css.trimmingCharacters(in: .whitespaces)
+        guard s.hasPrefix("#") else { return nil }
+        s.removeFirst()
+        if s.count == 3 { s = s.map { "\($0)\($0)" }.joined() }
+        guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
+        self.init(hex: v)
+    }
+}
+
+/// Two things a web view's text field does differently from the PWA in Safari, put right for
+/// the terminal: the app's keyboard button may give it the keyboard (Safari lets a tap's own
+/// handler do that; a web view in an app wants a tap inside it), and no form bar (‹ › Done)
+/// sits over the key row.
+enum TerminalKeyboard {
+    @MainActor private static var allowed = false
+
+    /// WKContentView's focus hook told every focus is the user's own, as Capacitor and
+    /// Cordova apps do for keyboardDisplayRequiresUserAction = false. Without the hook (a
+    /// newer WebKit), the keyboard button does nothing and a tap on the terminal still works.
+    @MainActor static func allowFocusFromApp() {
+        guard !allowed, let cls = NSClassFromString("WKContentView") else { return }
+        allowed = true
+        let sel = sel_getUid("_elementDidFocus:userIsInteracting:blurPreviousNode:activityStateChanges:userObject:")
+        guard let method = class_getInstanceMethod(cls, sel) else { return }
+        let original = method_getImplementation(method)
+        typealias Fn = @convention(c) (AnyObject, Selector, UnsafeRawPointer?, Bool, Bool, UInt64, AnyObject?) -> Void
+        let call = unsafeBitCast(original, to: Fn.self)
+        let block: @convention(block) (AnyObject, UnsafeRawPointer?, Bool, Bool, UInt64, AnyObject?) -> Void = { me, info, _, blur, changes, obj in
+            call(me, sel, info, true, blur, changes, obj)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    /// The web view's content view swapped for a subclass with no input accessory view.
+    @MainActor static func hideAccessoryBar(in wv: WKWebView) {
+        guard let content = wv.scrollView.subviews.first(where: { String(describing: type(of: $0)).hasPrefix("WKContent") }) else { return }
+        let base: AnyClass = type(of: content)
+        let name = "CCTerminalContentView"
+        var cls: AnyClass? = NSClassFromString(name)
+        if cls == nil, let made = objc_allocateClassPair(base, name, 0) {
+            let block: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+            let sel = #selector(getter: UIResponder.inputAccessoryView)
+            if let m = class_getInstanceMethod(UIView.self, sel) {
+                class_addMethod(made, sel, imp_implementationWithBlock(block), method_getTypeEncoding(m))
+            }
+            objc_registerClassPair(made)
+            cls = made
+        }
+        if let cls { object_setClass(content, cls) }
+    }
+}

@@ -1,0 +1,5 @@
+// Your own signing. Set both before building for a device.
+// DEVELOPMENT_TEAM: your Team ID, from Xcode > Settings > Accounts.
+// APP_BUNDLE_ID: an identifier no one else uses, such as com.yourname.ccagent.
+DEVELOPMENT_TEAM =
+APP_BUNDLE_ID = com.example.ccagent

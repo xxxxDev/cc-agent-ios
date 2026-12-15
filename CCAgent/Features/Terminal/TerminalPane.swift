@@ -1,0 +1,414 @@
+import SwiftUI
+import GameController
+import UniformTypeIdentifiers
+
+/// One terminal (TerminalPane.vue on a phone): the slim status line with its reattach button,
+/// the screen, the chat's box when chosen, and the row of keys a phone keyboard lacks with the
+/// keyboard and box buttons, all on the terminal's own dark colour.
+struct TerminalPane: View {
+    @Environment(AppState.self) private var app
+    @Environment(\.scenePhase) private var phase
+    /// "terminal/<agent>[/sh/<n>]" or "terminal/host/<machine>/<n>".
+    let path: String
+    var label: String? = nil
+    var folder: String? = nil
+    /// Claude's own terminal: Shift+Enter is a new line there.
+    var claude = false
+    var autofocus = true
+    /// Where a file given here goes; nil takes none.
+    var files: TerminalFileTarget? = nil
+
+    @State private var screen: TerminalScreen
+    @State private var socket: TerminalSocket
+    @State private var composing = false
+    @State private var draft = ""
+    @State private var keyPage: Int? = 0
+    @State private var keyboard = KeyboardWatch.shared
+    @FocusState private var draftFocused: Bool
+    @State private var sender = TerminalFileSender()
+    @State private var dropping: Int?
+    @Environment(\.terminalDrag) private var pageDrag
+    /// The box's own attachments, in it until it is sent.
+    @State private var attached: [DraftFile] = []
+    @State private var attachedURLs: [UUID: URL] = [:]
+    @State private var uploading = false
+
+    init(client: APIClient, path: String, label: String? = nil, folder: String? = nil, claude: Bool = false, autofocus: Bool = true, files: TerminalFileTarget? = nil) {
+        self.path = path; self.label = label; self.folder = folder; self.claude = claude; self.autofocus = autofocus; self.files = files
+        _screen = State(initialValue: TerminalScreen(claude: claude))
+        _socket = State(initialValue: TerminalSocket(client: client, path: path))
+    }
+
+    private var bg: Color { screen.background }
+    private var connected: Bool { socket.status == "終端已連線" }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            bar
+            TerminalScreenView(screen: screen)
+                .background(bg)
+                .accessibilityIdentifier("terminal.screen")
+                .onDrop(of: files == nil ? [] : [.item], delegate: ChatFileDrop(count: Binding(get: { dropping }, set: { dropping = $0; pageDrag?.wrappedValue = $0 })) { urls in Task { await give(urls) } })
+                .overlay { if dropping != nil, pageDrag == nil { dropHint } }
+                .overlay(alignment: .bottomTrailing) {
+                    if !sender.sending.isEmpty {
+                        Text(sender.sending).font(.system(size: 12)).foregroundStyle(.white).lineLimit(1).truncationMode(.middle)
+                            .padding(.horizontal, 12).padding(.vertical, 6).background(Capsule().fill(.black.opacity(0.6))).padding(14)
+                    }
+                }
+            if composing { compose }
+            // A keyboard of keys at hand (a Mac, or one joined to the iPad) has these keys:
+            // the PWA on a computer shows no row.
+            if !keyboard.hardware { keys }
+        }
+        .background(bg.ignoresSafeArea())
+        .task { await start() }
+        .onChange(of: app.terminalThemeTick) { _, _ in Task { screen.applyTheme(await TerminalTheme.load(app)) } }
+        .onDisappear { socket.close(); sender.leave(); TempCopy.remove(Array(attachedURLs.values)) }
+        .onChange(of: files, initial: true) { _, f in if case .agent = f { screen.takesFiles = true } else { screen.takesFiles = false } }
+        .alert("CC Agent", isPresented: Binding(get: { sender.problem != nil }, set: { if !$0 { sender.problem = nil } })) {
+            Button(L.t("好", "OK"), role: .cancel) {}
+        } message: { Text(sender.problem ?? "") }
+        .confirmDialog(Bindable(sender).confirm)
+        .onChange(of: phase) { _, p in
+            if p == .background { socket.wentBackground() }
+            else if p == .active { socket.cameForward(); screen.refresh() }
+        }
+    }
+
+    private func start() async {
+        sender.back()
+        screen.onInput = { [socket] d in socket.send(d) }
+        screen.onFiles = { urls in Task { await give(urls) } }
+        screen.onFilesUnread = { sender.problem = L.t("無法放到終端機", "Could not put it in the terminal") }
+        screen.onSize = { [socket] c, r in socket.resize(cols: c, rows: r) }
+        socket.onData = { [screen] d in screen.write(d) }
+        socket.onReset = { [screen] in screen.reset() }
+        socket.currentSize = { [screen] in screen.size }
+        socket.start()
+        if autofocus { screen.focus() }
+        screen.applyTheme(await TerminalTheme.load(app))
+    }
+
+    // MARK: the status line
+
+    /// TerminalPane.vue .terminal-bar: 13 pt, 6 by 16 in, the light, the tab's name and folder
+    /// (or the state while the line is not up), then the reattach arrow.
+    private var bar: some View {
+        HStack(spacing: 6) {
+            Circle().fill(connected ? DP.green : DP.grey).frame(width: 7, height: 7)
+            if let label {
+                Text(label).fontWeight(.semibold).foregroundStyle(.white.opacity(0.85)).lineLimit(1).layoutPriority(1)
+                if !connected { Text(terminalStatusText(socket.status)).lineLimit(1) }
+                else if let folder, folder != label { Text(folder).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.head) }
+            } else {
+                Text(terminalStatusText(socket.status)).lineLimit(1)
+            }
+            Button { socket.connect(manual: true); screen.focus() } label: {
+                F7("arrow_clockwise", size: 14).frame(width: 24, height: 20).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L.t("重新附接", "Reattach"))
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(.white.opacity(0.6))
+        .padding(.horizontal, 16).padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(bg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("terminal.status")
+    }
+
+    // MARK: the chat's box over the keys
+
+    private var canSend: Bool { connected && !uploading && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attached.isEmpty) }
+    private var takesAttachments: Bool { if case .agent = files { return true } else { return false } }
+
+    /// Files dropped or pasted on the terminal: up, then their paths typed in, or put in the box.
+    private func give(_ urls: [URL]) async {
+        defer { TempCopy.remove(urls) }
+        switch files {
+        case .agent(let id):
+            let r = await sender.toAgent(app, id, urls)
+            if !r.text.isEmpty, !type(r.text) { sender.forget(app, id, r.ids) }
+        case .host(let id, let cwd):
+            let t = await sender.toHost(app, id, cwd: cwd, urls)
+            if !t.isEmpty, !type(t) { sender.problem = L.t("終端機尚未連線，路徑沒有打進去", "The terminal is not connected; the path was not typed") }
+        case nil: break
+        }
+    }
+
+    private func type(_ text: String) -> Bool {
+        if composing {
+            draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + text
+            draftFocused = true
+            return true
+        }
+        guard connected else { return false }
+        screen.paste(text)
+        return true
+    }
+
+    private var dropHint: some View {
+        let host: Bool = { if case .host = files { return true } else { return false } }()
+        return VStack(spacing: 6) {
+            F7("arrow_down_doc", size: 28)
+            Text(L.t("放到終端機", "Drop into the terminal")).font(.system(size: 17, weight: .semibold))
+            Text(host ? L.t("上傳到終端機所在的資料夾，把路徑打進終端機，不會按 Enter", "Uploaded to the terminal's folder and its path typed in, without pressing Enter")
+                      : L.t("把檔案路徑打進終端機，不會按 Enter", "The file's path is typed in without Enter"))
+                .font(.system(size: 13)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+        }
+        .foregroundStyle(.white).padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.black.opacity(0.6)))
+        .overlay { RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.5), style: StrokeStyle(lineWidth: 2, dash: [8, 6])) }
+        .padding(12).allowsHitTesting(false)
+    }
+
+    private func attach(_ urls: [URL]) {
+        for u in urls {
+            let d = DraftFile(name: u.lastPathComponent)
+            d.size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? nil
+            if UTType(filenameExtension: u.pathExtension)?.conforms(to: .image) == true {
+                d.thumb = UIImage(contentsOfFile: u.path)?.preparingThumbnail(of: CGSize(width: 96, height: 96))
+            }
+            attachedURLs[d.id] = u
+            attached.append(d)
+        }
+    }
+    private func detach(_ d: DraftFile) {
+        attached.removeAll { $0.id == d.id }
+        if let u = attachedURLs.removeValue(forKey: d.id) { TempCopy.remove([u]) }
+    }
+
+    private var compose: some View {
+        VStack(spacing: 6) {
+            if !attached.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) { ForEach(attached) { d in DraftChip(draft: d, waiting: true) { if !uploading { detach(d) } } } }.padding(.horizontal, 12)
+                }
+                .scrollIndicators(.hidden)
+                .environment(\.colorScheme, .dark)
+            }
+            composeBox
+        }
+        .padding(.top, 8)
+    }
+
+    private var composeBox: some View {
+        ComposerLayout(tall: draftFocused, start: 46) {
+            UploadMenu(picked: attach) { F7("plus", size: 24).foregroundStyle(.white.opacity(takesAttachments && !uploading ? 1 : 0.35)).frame(width: 40, height: 40).contentShape(Circle()) }
+                .disabled(!takesAttachments || uploading)
+                .accessibilityLabel(L.t("加入附件", "Add attachments")).accessibilityIdentifier("terminal.attach")
+            TextField(L.t("訊息或指令", "Message or command"), text: $draft, axis: .vertical)
+                .font(.system(size: 17)).foregroundStyle(.white)
+                .lineLimit(1...8)
+                .focused($draftFocused)
+                .textInputAutocapitalization(.never)
+                .padding(.vertical, 9)
+                .accessibilityIdentifier("terminal.compose")
+            Button { sendDraft() } label: {
+                Group {
+                    if uploading { ProgressView().tint(.white) }
+                    else { F7("arrow_up", size: canSend ? 20 : 28).foregroundStyle(canSend ? Color.black : Color.white.opacity(0.35)) }
+                }
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(canSend ? Color.white : .clear))
+                    .frame(width: 40, height: 40)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .accessibilityLabel(L.t("送進終端機", "Send to the terminal"))
+            .accessibilityIdentifier("terminal.send")
+        }
+        .padding(draftFocused ? 6 : 4)
+        .frame(minHeight: 48)
+        .nativeGlass(RoundedRectangle(cornerRadius: 24, style: .continuous), fallback: Color(hex: 0x323232).opacity(0.5))
+        .environment(\.colorScheme, .dark)
+        .padding(.horizontal, draftFocused ? 8 : 12)
+        .animation(.easeOut(duration: 0.22), value: draftFocused)
+    }
+
+    /// What is written goes in as one paste and Enter.
+    private func sendDraft() {
+        guard canSend else { return }
+        // With attachments: up first, their paths in after the words, then Enter. A send that
+        // could not go keeps the words and the files.
+        if !attached.isEmpty, case .agent(let id) = files {
+            let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sent = attached
+            // Taken out first, so what is typed or dropped meanwhile stays for the next one; put
+            // back in front of it when this did not go.
+            draft = ""
+            uploading = true
+            Task {
+                defer { uploading = false }
+                let r = await sender.toAgent(app, id, sent.compactMap { attachedURLs[$0.id] })
+                guard !r.text.isEmpty, connected else {
+                    if !r.ids.isEmpty { sender.forget(app, id, r.ids, say: !r.text.isEmpty || sender.problem == nil) }
+                    draft = [words, draft].filter { !$0.isEmpty }.joined(separator: " ")
+                    return
+                }
+                screen.paste((words.isEmpty ? "" : words + " ") + r.text, enter: true)
+                for d in sent { detach(d) }
+            }
+            return
+        }
+        screen.paste(draft, enter: true)
+        draft = ""
+        draftFocused = true
+    }
+
+    // MARK: the keys
+
+    private struct Key: Identifiable { let label: String; let name: String; var text: String? = nil; var mod: String? = nil; var icon: String? = nil; let seq: String; var id: String { label } }
+    private static let pages: [[Key]] = [
+        [Key(label: "Esc", name: "Esc", text: "esc", seq: "\u{1b}"), Key(label: "Tab", name: "Tab", text: "tab", seq: "\t"),
+         Key(label: "⇧Tab", name: "Shift+Tab", text: "tab", mod: "⇧", seq: "\u{1b}[Z"),
+         Key(label: "↑", name: L.t("上", "Up"), icon: "chevron_up", seq: "\u{1b}[A"), Key(label: "↓", name: L.t("下", "Down"), icon: "chevron_down", seq: "\u{1b}[B"),
+         Key(label: "←", name: L.t("左", "Left"), icon: "chevron_left", seq: "\u{1b}[D"), Key(label: "→", name: L.t("右", "Right"), icon: "chevron_right", seq: "\u{1b}[C"),
+         Key(label: "^C", name: "Ctrl+C", text: "^C", seq: "\u{03}")],
+        [Key(label: "Home", name: "Home", text: "home", seq: "\u{1b}[H"), Key(label: "End", name: "End", text: "end", seq: "\u{1b}[F"),
+         Key(label: "PgUp", name: "Page Up", text: "pgup", seq: "\u{1b}[5~"), Key(label: "PgDn", name: "Page Down", text: "pgdn", seq: "\u{1b}[6~")],
+    ]
+
+    /// .terminal-keys: a 44 pt capsule of keys in pages swiped sideways with dots under them,
+    /// then the round keyboard and box buttons; 8 by 12 in, and down in the home bar's band
+    /// while the keyboard is away.
+    private var keys: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 0) {
+                    ForEach(Array(Self.pages.enumerated()), id: \.offset) { p, row in
+                        HStack(spacing: 0) { ForEach(row) { k in keyButton(k) } }
+                            .padding(.horizontal, 4)
+                            .containerRelativeFrame(.horizontal)
+                            .id(p)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $keyPage)
+            .frame(height: 44)
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 4) {
+                    ForEach(0..<Self.pages.count, id: \.self) { p in
+                        Circle().fill(.white.opacity(p == (keyPage ?? 0) ? 0.5 : 0.16)).frame(width: 4, height: 4)
+                    }
+                }
+                .padding(.bottom, 2).allowsHitTesting(false)
+            }
+            .background(Capsule().fill(.white.opacity(0.08)))
+            .clipShape(Capsule())
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(L.t("終端機按鍵", "Terminal keys"))
+            round(keyboard.up && screen.focused ? "keyboard_chevron_compact_down" : "keyboard", on: false,
+                  label: keyboard.up && screen.focused ? L.t("收起鍵盤", "Hide keyboard") : L.t("叫出鍵盤", "Show keyboard")) {
+                if keyboard.up && screen.focused { screen.blur() } else { draftFocused = false; screen.focus() }
+            }
+            .accessibilityIdentifier("terminal.keyboard")
+            round(composing ? "square_pencil_fill" : "square_pencil", on: composing, label: L.t("用輸入框打字", "Type in a box")) {
+                composing.toggle()
+                if composing { draftFocused = true } else { draftFocused = false }
+            }
+            .accessibilityIdentifier("terminal.composeToggle")
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, keyboard.up ? 8 : max(8, keyboard.homeBar - 8))
+        .background(bg)
+        .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    private func keyButton(_ k: Key) -> some View {
+        Button { socket.send(k.seq) } label: {
+            Group {
+                if let icon = k.icon { F7(icon, size: 15) }
+                else {
+                    HStack(spacing: 1) {
+                        if let mod = k.mod { Text(mod).font(.system(size: 14, weight: .semibold)).offset(y: -1) }
+                        Text(k.text ?? k.label).font(.system(size: 13, design: .monospaced))
+                    }
+                    .lineLimit(1).fixedSize()
+                }
+            }
+            .foregroundStyle(.white.opacity(0.85))
+            .frame(minWidth: 26, maxWidth: .infinity).frame(height: 32)
+            .padding(.horizontal, 4)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(TerminalKeyStyle())
+        .accessibilityLabel(k.name)
+        .accessibilityIdentifier("terminal.key." + k.label)
+    }
+
+    private func round(_ icon: String, on: Bool, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            F7(icon, size: 18).foregroundStyle(.white.opacity(0.85))
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(.white.opacity(on ? 0.2 : 0.08)))
+        }
+        .buttonStyle(TerminalKeyStyle(round: true))
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// .terminal-key:active: a lighter fill while held.
+private struct TerminalKeyStyle: ButtonStyle {
+    var round = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.background {
+            if configuration.isPressed { (round ? AnyShape(Circle()) : AnyShape(Capsule())).fill(.white.opacity(0.18)) }
+        }
+    }
+}
+
+/// Whether the keyboard is up, and the home bar's height while it is not.
+@MainActor @Observable
+final class KeyboardWatch {
+    static let shared = KeyboardWatch()
+    private static var attached: Bool {
+        return ProcessInfo.processInfo.isiOSAppOnMac || GCKeyboard.coalesced != nil
+    }
+    private(set) var up = false
+    /// On a Mac none comes up, but input methods report theirs as they compose: pages keep their
+    /// height whatever those say.
+    static let ignored: SafeAreaRegions = ProcessInfo.processInfo.isiOSAppOnMac ? .keyboard : []
+    /// A keyboard with real keys: a Mac, or one connected to the iPad.
+    private(set) var hardware = KeyboardWatch.attached
+    var homeBar: CGFloat {
+        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first?.safeAreaInsets.bottom ?? 0
+    }
+    private init() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] n in
+            let h = (n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0
+            MainActor.assumeIsolated { self?.up = h > 120 && !ProcessInfo.processInfo.isiOSAppOnMac }
+        }
+        for name in [NSNotification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.hardware = KeyboardWatch.attached }
+            }
+        }
+        nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.up = false }
+        }
+    }
+}
+
+/// This computer's terminal theme (js/terminalTheme.js), asked for once; nil for CC Agent's own.
+@MainActor enum TerminalTheme {
+    private static var cached: JSONValue??
+    static func load(_ app: AppState) async -> JSONValue? {
+        let prefs = try? await app.client.get("preferences", as: JSONValue.self)
+        if prefs?["terminalTheme"]?.string == "cc-agent" { return nil }
+        if let c = cached { return c }
+        let r = try? await app.client.get("preferences/terminal-theme", as: JSONValue.self)
+        let t = r?["theme"].flatMap { $0 == .null ? nil : $0 }
+        if r != nil { cached = .some(t) }
+        return t
+    }
+}
