@@ -23,6 +23,11 @@ struct SftpEntry: Hashable, Identifiable {
     /// ISO time for this computer's files, `ls -la`'s own words for a machine's.
     let modified: String
     let mode: String
+    /// The machine and server it was listed on (SftpModel's era) and the folder it is in: a
+    /// row or menu kept from before another one was shown acts on nothing. nil for one not
+    /// read from a listing.
+    var era: Int?
+    var folder: String?
 
     init?(_ v: JSONValue) {
         guard let n = v["name"]?.string, !n.isEmpty else { return nil }
@@ -66,6 +71,9 @@ struct SftpTransfer: Identifiable, Hashable {
     var ready = false
     /// Run by the app itself (an upload in parts, a download to the device): no cancel.
     var device = false
+    /// The machine and server it was listed for (SftpModel's era): one kept from before another
+    /// was shown is neither shown nor cancelled. nil for one not made by the model.
+    var era: Int?
 
     init(id: String, direction: String, name: String, percent: Int?, fromDevice: Bool, toDevice: Bool) {
         self.id = id; self.direction = direction; self.name = name; self.count = 1; self.percent = percent
@@ -169,30 +177,72 @@ final class SftpModel {
     var remote = SftpPane()
     var transfers: [SftpTransfer] = []
     var deviceJobs: [SftpTransfer] = []
-    var confirm: ConfirmRequest?
+    /// One dialog at a time: the others wait their turn (shown once this one has gone), and each
+    /// question is answered once, by its own buttons.
+    /// An overwrite question gone without an answer is No, at once. A system alert runs its
+    /// button's action before it clears the binding (measured: testR3_12AlertButtonOrder), so a
+    /// tapped button has answered by then; a late call of an old button changes nothing.
+    var confirm: ConfirmRequest? {
+        didSet {
+            if let old = oldValue, old.id != confirm?.id, let key = askOf.removeValue(forKey: old.id) { answer(key, false) }
+            if confirm == nil, !queued.isEmpty { nextSoon() }
+        }
+    }
     var prompt: PromptRequest?
     var share: SftpShareFile?
     @ObservationIgnored private var watching: Set<String> = []
     @ObservationIgnored private var taking: Set<String> = []
     @ObservationIgnored private var poll: Task<Void, Never>?
+    @ObservationIgnored private var queued: [ConfirmRequest] = []
+    @ObservationIgnored private var nexting = false
+    /// Overwrite questions still open, by their own key.
+    @ObservationIgnored private var asks: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    /// The question's key by its dialog's id.
+    @ObservationIgnored private var askOf: [UUID: UUID] = [:]
+    /// Counts machines (and servers) shown: work begun on an earlier one sends and asks nothing after.
+    @ObservationIgnored private var era = 0
+    /// The view is up (between start and stop): only then is a new question asked, or an error said.
+    @ObservationIgnored private var active = false
+    /// Numbers every folder read, on both sides and across machines: one asked before the
+    /// panes were set up again can never pass for the latest.
+    @ObservationIgnored private var reads = 0
 
     var solo: Bool { hostId == "local" }
     func idOf(_ s: SftpSide) -> String { s == .local ? "local" : hostId }
     func pane(_ s: SftpSide) -> SftpPane { s == .local ? local : remote }
     func edit(_ s: SftpSide, _ f: (inout SftpPane) -> Void) { if s == .local { f(&local) } else { f(&remote) } }
-    var shownTransfers: [SftpTransfer] { Array((deviceJobs + transfers).prefix(4)) }
+    /// Only the machine and server shown: the device's work for one shown before is not listed.
+    var shownTransfers: [SftpTransfer] { Array((deviceJobs.filter { $0.era == nil || $0.era == era } + transfers).prefix(4)) }
+    /// What a piece of work began on, taken when it is asked for: the machine and server (`era`)
+    /// and the client. Work whose binding is no longer the shown one sends nothing.
+    struct Bound { let era: Int; let client: APIClient? }
+    private var bound: Bound { Bound(era: era, client: client) }
+    /// The row was listed on the machine and server shown now, in the folder its side shows now:
+    /// a row or menu kept from another folder or machine acts on nothing.
+    private func current(_ s: SftpSide, _ e: SftpEntry) -> Bool {
+        (e.era.map { $0 == era } ?? true) && (e.folder.map { $0 == pane(s).path } ?? true)
+    }
 
     func start(client: APIClient, hostId: String, hostName: String) {
         // Turning to another machine lets the server sign out of the one shown before.
         if hostId != self.hostId { release() }
+        // Another machine or server: work begun on the one before sends nothing more and says
+        // nothing here. The same one shown again keeps its uploads going.
+        // Files fetched on it and not yet taken stay to be taken when the same one is shown again.
+        if hostId != self.hostId || client !== self.client { era += 1; taking = [] }
+        dropAsks()
+        active = true
         self.client = client; self.hostId = hostId; self.hostName = hostName
-        poll?.cancel(); watching = []; taking = []
+        poll?.cancel(); watching = []
         local = SftpPane(); remote = SftpPane(); transfers = []
-        Task { await load(.local, at: "~") }
-        if !solo { Task { await load(.remote, at: "") } }
-        Task { await refreshTransfers() }
+        let b = bound
+        Task { await load(.local, at: "~", bound: b) }
+        if !solo { Task { await load(.remote, at: "", bound: b) } }
+        Task { await refreshTransfers(bound: b) }
     }
-    func stop() { poll?.cancel(); poll = nil }
+    /// The view gone: open questions are No and none is asked after (a conflict met later ends its
+    /// transfer as cancelled); work that needs no answer goes on to the machine it was for.
+    func stop() { active = false; poll?.cancel(); poll = nil; dropAsks() }
     isolated deinit { release() }
     /// The view closing lets the server sign out of the machine it showed when nothing else uses
     /// that connection, so its light goes grey at once (HostSftp.vue release, hostTerminal.js).
@@ -206,8 +256,8 @@ final class SftpModel {
 
     /// The path as a query value with + and & escaped too (URLComponents leaves + as it is,
     /// which the server reads as a space).
-    private func request(_ method: String, _ path: String, query: [String: String] = [:], json: JSONBody? = nil) -> URLRequest {
-        guard let client else { return URLRequest(url: URL(string: "about:blank")!) }
+    private func request(_ method: String, _ path: String, query: [String: String] = [:], json: JSONBody? = nil, on given: APIClient? = nil) -> URLRequest {
+        guard let client = given ?? client else { return URLRequest(url: URL(string: "about:blank")!) }
         let body = json?.data ?? (method == "GET" || method == "DELETE" ? nil : Data("{}".utf8))
         var r = client.makeRequest(method, path, body: body)
         if !query.isEmpty, let u = r.url, var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
@@ -221,9 +271,10 @@ final class SftpModel {
         return r
     }
 
-    private func json(_ method: String, _ path: String, query: [String: String] = [:], body: JSONBody? = nil) async throws -> JSONValue {
-        guard let client else { throw APIError(status: 0, message: "No client", code: nil, retryAfter: nil, body: nil) }
-        let (d, _) = try await client.send(request(method, path, query: query, json: body))
+    /// `on`: the client a piece of work began with (another machine chosen since does not move it).
+    private func json(_ method: String, _ path: String, query: [String: String] = [:], body: JSONBody? = nil, on given: APIClient? = nil) async throws -> JSONValue {
+        guard let client = given ?? client else { throw APIError(status: 0, message: "No client", code: nil, retryAfter: nil, body: nil) }
+        let (d, _) = try await client.send(request(method, path, query: query, json: body, on: client))
         return try client.decode(d)
     }
 
@@ -235,12 +286,20 @@ final class SftpModel {
 
     /// HostSftp.vue load(): only the last of quick taps is shown; a move other than a refresh
     /// goes on the way back (or forward).
-    func load(_ s: SftpSide, at: String? = nil, move: String = "go") async {
+    /// Asked of the machine and server shown when it began (`era`): its answer, or error, is
+    /// dropped once another one is shown or a later read of the side was asked.
+    /// `bound`: taken when it was asked for (a tap); another machine or server shown since, and
+    /// nothing is sent.
+    func load(_ s: SftpSide, at: String? = nil, move: String = "go", bound b: Bound? = nil) async {
         var turn = 0, from = ""
-        edit(s) { p in p.loading = true; p.error = ""; p.turn += 1; turn = p.turn; from = p.path }
+        let was = b?.era ?? era, c = b == nil ? client : b!.client, at0 = hostPath(s, "files")
+        guard was == era else { return }
+        reads += 1
+        let mine = reads
+        edit(s) { p in p.loading = true; p.error = ""; p.turn = mine; turn = mine; from = p.path }
         do {
-            let r = try await json("GET", hostPath(s, "files"), query: ["path": at ?? from])
-            guard pane(s).turn == turn else { return }
+            let r = try await json("GET", at0, query: ["path": at ?? from], on: c)
+            guard was == era, pane(s).turn == turn else { return }
             let path = r["path"]?.string ?? ""
             let entries = (r["entries"]?.array ?? []).compactMap(SftpEntry.init).sorted {
                 $0.dir != $1.dir ? $0.dir : $0.name.localizedStandardCompare($1.name) == .orderedAscending
@@ -252,10 +311,10 @@ final class SftpModel {
                     else { if p.back.last != from { p.back.append(from) }; p.forward = [] }
                 }
                 p.path = path; p.display = r["display"]?.string ?? path
-                p.parent = r["parent"]?.string; p.entries = entries; p.selected = []; p.loading = false
+                p.parent = r["parent"]?.string; p.entries = entries.map { var e = $0; e.era = was; e.folder = path; return e }; p.selected = []; p.loading = false
             }
         } catch {
-            guard pane(s).turn == turn else { return }
+            guard was == era, pane(s).turn == turn else { return }
             edit(s) { p in
                 p.error = SftpText.host(errorText(error)).isEmpty ? L.t("讀取失敗", "Could not read it") : SftpText.host(errorText(error))
                 // A folder gone since it was visited is dropped from the way back or forward.
@@ -265,17 +324,24 @@ final class SftpModel {
         }
     }
 
-    func up(_ s: SftpSide) { if let p = pane(s).parent { Task { await load(s, at: p) } } }
+    // The folder and the machine are taken at the tap: one shown before the read begins hears nothing.
+    func up(_ s: SftpSide) { if let p = pane(s).parent { let b = bound; Task { await load(s, at: p, bound: b) } } }
     func step(_ s: SftpSide, _ by: Int) {
         let p = pane(s), list = by < 0 ? p.back : p.forward
         guard let to = list.last, !p.loading else { return }
-        Task { await load(s, at: to, move: by < 0 ? "back" : "forward") }
+        let b = bound
+        Task { await load(s, at: to, move: by < 0 ? "back" : "forward", bound: b) }
     }
-    func open(_ s: SftpSide, _ e: SftpEntry) { if e.dir { Task { await load(s, at: join(pane(s).path, e.name)) } } }
-    func toggle(_ s: SftpSide, _ e: SftpEntry) { edit(s) { p in if p.selected.contains(e.name) { p.selected.remove(e.name) } else { p.selected.insert(e.name) } } }
+    func open(_ s: SftpSide, _ e: SftpEntry) {
+        guard e.dir, current(s, e) else { return }
+        let to = join(e.folder ?? pane(s).path, e.name), b = bound
+        Task { await load(s, at: to, bound: b) }
+    }
+    func toggle(_ s: SftpSide, _ e: SftpEntry) { guard current(s, e) else { return }; edit(s) { p in if p.selected.contains(e.name) { p.selected.remove(e.name) } else { p.selected.insert(e.name) } } }
 
     /// A tap on a phone: with several ticked it ticks; a folder opens; a file is picked alone.
     func tapped(_ s: SftpSide, _ e: SftpEntry) {
+        guard current(s, e) else { return }
         if pane(s).selected.count > 1 { return toggle(s, e) }
         if e.dir { return open(s, e) }
         edit(s) { $0.selected = [e.name] }
@@ -283,66 +349,112 @@ final class SftpModel {
 
     /// The names an action is for: all ticked ones when this row is one of them.
     func picked(_ s: SftpSide, _ e: SftpEntry) -> [String] {
+        guard current(s, e) else { return [] }
         let sel = pane(s).selected
         return sel.contains(e.name) ? pane(s).entries.map(\.name).filter { sel.contains($0) } : [e.name]
     }
 
-    private func alert(_ e: Error) { confirm = ConfirmRequest(title: SftpText.host(errorText(e))) }
+    private func alert(_ e: Error) { show(ConfirmRequest(title: SftpText.host(errorText(e)))) }
 
-    private func op(_ s: SftpSide, _ body: [String: Any]) async {
-        do { _ = try await json("POST", hostPath(s, "files"), body: JSONBody(body)) } catch { alert(error) }
-        await load(s)
+    /// Only while the view is up: one shown after it has gone would wait for no one.
+    private func show(_ r: ConfirmRequest) {
+        guard active else { return }
+        if confirm == nil, !nexting { confirm = r } else { queued.append(r) }
+    }
+    /// After the one before has gone off the screen (its closing sets `confirm` to nil).
+    private func nextSoon() {
+        guard !nexting else { return }
+        nexting = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(350))
+            nexting = false
+            if confirm == nil, !queued.isEmpty { confirm = queued.removeFirst() }
+        }
+    }
+    /// The view gone, or another machine: every question still open is No and none waits.
+    /// Leaving alone does not stop work under way without a question (an upload still lands).
+    private func dropAsks() {
+        let open = asks
+        asks = [:]; askOf = [:]; queued = []
+        if confirm != nil { confirm = nil }
+        if prompt != nil { prompt = nil }
+        for c in open.values { c.resume(returning: false) }
+    }
+
+    /// On the machine shown when it was asked for (`from`, its era): another one since, and nothing goes.
+    private func op(_ s: SftpSide, _ body: [String: Any], from: Int, on c: APIClient?) async {
+        guard from == era else { return }
+        do { _ = try await json("POST", hostPath(s, "files"), body: JSONBody(body), on: c) } catch { if from == era { alert(error) } }
+        if from == era { await load(s) }
     }
 
     func mkdir(_ s: SftpSide) {
+        let from = era, c = client
         prompt = PromptRequest(title: L.t("新增資料夾", "New folder"), text: L.t("資料夾名稱", "Folder name")) { [weak self] name in
             let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let self, !n.isEmpty else { return }
             let at = self.pane(s).path
-            Task { await self.op(s, ["op": "mkdir", "path": at, "name": n]) }
+            Task { await self.op(s, ["op": "mkdir", "path": at, "name": n], from: from, on: c) }
         }
     }
 
     func rename(_ s: SftpSide, _ e: SftpEntry) {
-        let full = join(pane(s).path, e.name)
+        guard current(s, e) else { return }
+        let full = join(e.folder ?? pane(s).path, e.name), from = era, c = client
         prompt = PromptRequest(title: L.t("重新命名", "Rename"), text: L.t("新的名稱", "New name"), value: e.name) { [weak self] name in
             let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let self, !n.isEmpty, n != e.name else { return }
-            Task { await self.op(s, ["op": "rename", "path": full, "name": n]) }
+            Task { await self.op(s, ["op": "rename", "path": full, "name": n], from: from, on: c) }
         }
     }
 
     func chmod(_ s: SftpSide, _ e: SftpEntry) {
-        let full = join(pane(s).path, e.name)
+        guard current(s, e) else { return }
+        let full = join(e.folder ?? pane(s).path, e.name), from = era, c = client
         let now = e.mode.range(of: #"^[0-7]+$"#, options: .regularExpression) != nil ? String(e.mode.suffix(3)) : ""
         prompt = PromptRequest(title: L.t("修改權限", "Permissions"), text: L.t("權限（例如 644、755）", "Permissions (such as 644 or 755)"), value: now, keyboard: .numberPad) { [weak self] mode in
             let m = mode.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let self, !m.isEmpty else { return }
-            Task { await self.op(s, ["op": "chmod", "path": full, "mode": m]) }
+            Task { await self.op(s, ["op": "chmod", "path": full, "mode": m], from: from, on: c) }
         }
     }
 
     func delete(_ s: SftpSide, _ e: SftpEntry) {
-        let names = picked(s, e), dir = pane(s).path
+        guard current(s, e) else { return }
+        let names = picked(s, e), dir = e.folder ?? pane(s).path, from = era, at = hostPath(s, "files"), c = client
         let what = names.count == 1 ? names[0] : SftpText.fmt("{n} 個項目", "{n} items", ["n": String(names.count)])
-        confirm = ConfirmRequest(title: L.t("刪除", "Delete"), text: SftpText.fmt("刪除 {what}？刪掉就救不回來。", "Delete {what}? It cannot be brought back.", ["what": what]),
+        show(ConfirmRequest(title: L.t("刪除", "Delete"), text: SftpText.fmt("刪除 {what}？刪掉就救不回來。", "Delete {what}? It cannot be brought back.", ["what": what]),
                                  action: L.t("好", "OK")) { [weak self] in
-            guard let self else { return }
+            // Said yes to after another machine was chosen (a late tap): nothing is deleted.
+            guard let self, from == self.era else { return }
             Task {
-                for n in names { do { _ = try await self.json("POST", self.hostPath(s, "files"), body: JSONBody(["op": "delete", "path": self.join(dir, n)])) } catch { self.alert(error) } }
-                await self.load(s)
+                for n in names {
+                    guard from == self.era else { return }
+                    do { _ = try await self.json("POST", at, body: JSONBody(["op": "delete", "path": self.join(dir, n)]), on: c) } catch { if from == self.era { self.alert(error) } }
+                }
+                if from == self.era { await self.load(s) }
             }
-        }
+        })
     }
 
     /// f7.dialog.confirm for a name already on the other side: true to replace it.
-    private func askOverwrite(_ e: Error) async -> Bool {
-        await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
-            confirm = ConfirmRequest(title: L.t("覆蓋檔案", "Replace files"),
-                                     text: SftpText.fmt("{message}。要蓋過去嗎？", "{message}. Replace it?", ["message": SftpText.host(errorText(e))]),
-                                     action: L.t("好", "OK"), ok: { done.resume(returning: true) }, cancel: { done.resume(returning: false) })
+    /// Asked in its turn; `from` is the era the transfer began in (a later one answers No).
+    private func askOverwrite(_ e: Error, from: Int) async -> Bool {
+        // Another machine since, or the view gone: no one to ask, so No.
+        guard from == era, active else { return false }
+        let key = UUID()
+        let yes = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+            asks[key] = done
+            let r = ConfirmRequest(title: L.t("覆蓋檔案", "Replace files"),
+                                   text: SftpText.fmt("{message}。要蓋過去嗎？", "{message}. Replace it?", ["message": SftpText.host(errorText(e))]),
+                                   action: L.t("好", "OK"), ok: { [weak self] in self?.answer(key, true) }, cancel: { [weak self] in self?.answer(key, false) })
+            askOf[r.id] = key
+            show(r)
         }
+        // Yes, but another machine was chosen before the work went on: No after all.
+        return yes && from == era
     }
+    private func answer(_ key: UUID, _ yes: Bool) { asks.removeValue(forKey: key)?.resume(returning: yes) }
 
     // MARK: transfers
 
@@ -350,50 +462,86 @@ final class SftpModel {
     func send(from s: SftpSide, names: [String], toDir: String? = nil) {
         guard !names.isEmpty, !solo else { return }
         let items = names.map { join(pane(s).path, $0) }
-        let to = toDir ?? pane(s.other).path
+        // The machine, its client and the era it was asked on: every try goes there, and a
+        // later machine hears nothing of it.
+        let to = toDir ?? pane(s.other).path, from = era, host = hostId, c = client
         Task {
             var overwrite = false
             while true {
+                guard from == era else { return }
                 do {
-                    _ = try await json("POST", "hosts/\(hostId)/transfers", body: JSONBody(["direction": s == .local ? "upload" : "download", "items": items, "toDir": to, "overwrite": overwrite]))
+                    _ = try await json("POST", "hosts/\(host)/transfers", body: JSONBody(["direction": s == .local ? "upload" : "download", "items": items, "toDir": to, "overwrite": overwrite]), on: c)
                     break
                 } catch {
-                    if (error as? APIError)?.status == 409, !overwrite, await askOverwrite(error) { overwrite = true; continue }
-                    if (error as? APIError)?.status != 409 || overwrite { alert(error) }
+                    if (error as? APIError)?.status == 409, !overwrite, await askOverwrite(error, from: from) { overwrite = true; continue }
+                    if from == era, (error as? APIError)?.status != 409 || overwrite { alert(error) }
                     return
                 }
             }
-            await refreshTransfers()
+            if from == era { await refreshTransfers() }
         }
     }
 
-    func refreshTransfers() async {
+    /// The list of the server and machine shown when it was asked (`bound`, taken then).
+    /// Only the latest read asked counts (each is numbered, across showings): an earlier one
+    /// answered later, one for a machine left since, or one that comes after the view has gone,
+    /// changes nothing and polls nothing. A file fetched and not taken yet waits for the next
+    /// showing of the same machine.
+    func refreshTransfers(bound b: Bound? = nil) async {
         poll?.cancel()
-        guard let r = try? await json("GET", "host-transfers") else { return }
-        let mine = (r["transfers"]?.array ?? []).compactMap(SftpTransfer.init).filter { $0.hostId == hostId }
-        for t in mine where watching.contains(t.id) && t.state == "done" {
-            watching.remove(t.id)
-            Task { await load(t.direction == "upload" ? .remote : .local) }
-        }
-        for t in mine where t.state == "running" { watching.insert(t.id) }
-        transfers = mine
-        for t in mine where t.toDevice && t.ready && taking.contains(t.id) {
-            taking.remove(t.id)
-            Task { await toDevice("host-transfers/\(t.id)/file", query: [:], name: t.name) }
-        }
-        if mine.contains(where: { $0.state == "running" }) {
-            poll = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(800))
-                guard !Task.isCancelled else { return }
-                await self?.refreshTransfers()
+        let was = b?.era ?? era, c = b == nil ? client : b!.client, host = hostId
+        guard was == era else { return }
+        listReads += 1
+        let mine = listReads
+        let got: Result<JSONValue, Error>
+        do { got = .success(try await json("GET", "host-transfers", on: c)) } catch { got = .failure(error) }
+        guard was == era, mine == listReads, active else { return }
+        guard case .success(let r) = got else {
+            // The latest read failed: work still running, or a file fetched and not taken yet, is
+            // asked about again a few times, then the failure is said (the list's refresh asks again).
+            if case .failure(let e) = got, transfers.contains(where: { $0.state == "running" }) || !taking.isEmpty {
+                listMisses += 1
+                if listMisses <= 4 { pollAgain() } else { listMisses = 0; alert(e) }
             }
+            return
+        }
+        listMisses = 0
+        let list = (r["transfers"]?.array ?? []).compactMap(SftpTransfer.init).filter { $0.hostId == host }.map { var t = $0; t.era = was; return t }
+        for t in list where watching.contains(t.id) && t.state == "done" {
+            watching.remove(t.id)
+            let side: SftpSide = t.direction == "upload" ? .remote : .local, now = bound
+            Task { await load(side, bound: now) }
+        }
+        for t in list where t.state == "running" { watching.insert(t.id) }
+        transfers = list
+        for t in list where t.toDevice && t.ready && taking.contains(t.id) {
+            taking.remove(t.id)
+            Task { await toDevice("host-transfers/\(t.id)/file", query: [:], name: t.name, on: c, from: was) }
+        }
+        if list.contains(where: { $0.state == "running" }) { pollAgain() }
+    }
+    private func pollAgain() {
+        let now = bound
+        poll = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard !Task.isCancelled else { return }
+            await self?.refreshTransfers(bound: now)
         }
     }
+    /// Numbers every read of the transfer list.
+    @ObservationIgnored private var listReads = 0
+    /// Reads of the transfer list failed in a row while something was waited on.
+    @ObservationIgnored private var listMisses = 0
 
+    /// On the server shown when it was tapped; another one shown before it went, and it does not.
     func cancel(_ t: SftpTransfer) {
+        // A row kept from a machine or server shown before cancels nothing here.
+        guard t.era.map({ $0 == era }) ?? true else { return }
+        let was = era, c = client
         Task {
-            _ = try? await json("DELETE", "host-transfers/\(t.id)")
-            await refreshTransfers()
+            guard was == era else { return }
+            _ = try? await json("DELETE", "host-transfers/\(t.id)", on: c)
+            if was == era { await refreshTransfers() }
         }
     }
 
@@ -410,9 +558,22 @@ final class SftpModel {
     // MARK: the device in the admin's hand
 
     /// Files picked on the phone: each goes up in parts (host-uploads), then to the folder.
+    /// Files dropped on a side (or on a folder in it): where they go (the server, machine and
+    /// folder) is fixed as they are let go of. One that arrives after another machine or server
+    /// is shown goes nowhere; one that arrives after another folder is opened goes to the one it
+    /// was dropped on.
+    func dropFiles(_ s: SftpSide, folder: String?, _ providers: [NSItemProvider]) {
+        let was = era, dir = folder.map { join(pane(s).path, $0) } ?? pane(s).path
+        ChatFileDrop.accept(providers) { [weak self] urls in
+            defer { TempCopy.remove(urls) }
+            guard let self, was == self.era else { return }
+            self.fromDevice(s, urls: urls, toDir: dir)
+        }
+    }
+
     func fromDevice(_ s: SftpSide, urls: [URL], toDir dir: String? = nil) {
         guard let client else { return }
-        let toDir = dir ?? pane(s).path, target = idOf(s)
+        let toDir = dir ?? pane(s).path, target = idOf(s), from = era
         for url in urls {
             let ok = url.startAccessingSecurityScopedResource()
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sftp-up-" + UUID().uuidString, isDirectory: true)
@@ -426,6 +587,7 @@ final class SftpModel {
             if ok { url.stopAccessingSecurityScopedResource() }
             let id = "device-" + UUID().uuidString
             var j = SftpTransfer(id: id, direction: "upload", name: url.lastPathComponent, percent: 0, fromDevice: true, toDevice: false)
+            j.era = from
             if !copied { j.state = "failed"; j.error = L.t("讀取失敗", "Could not read it") }
             deviceJobs = Array(([j] + deviceJobs).prefix(6))
             guard copied else { continue }
@@ -439,21 +601,23 @@ final class SftpModel {
                     var overwrite = false
                     var r: JSONValue = .null
                     while true {
+                        guard from == era else { job(id) { $0.state = "cancelled" }; return }
                         do {
-                            r = try await json("POST", "hosts/\(target)/receive", body: JSONBody(["attachmentId": a.id, "toDir": toDir, "overwrite": overwrite]))
+                            r = try await json("POST", "hosts/\(target)/receive", body: JSONBody(["attachmentId": a.id, "toDir": toDir, "overwrite": overwrite]), on: client)
                             break
                         } catch {
                             guard (error as? APIError)?.status == 409, !overwrite else { throw error }
-                            guard await askOverwrite(error) else { job(id) { $0.state = "cancelled" }; return }
+                            guard await askOverwrite(error, from: from) else { job(id) { $0.state = "cancelled" }; return }
                             overwrite = true
                         }
                     }
                     job(id) { $0.percent = 100; $0.state = "done" }
                     let here = r["local"]?.bool == true
-                    if here { await load(.local) } else { await refreshTransfers() }
+                    if from == era { if here { await load(.local) } else { await refreshTransfers() } }
                     dropJob(id, after: here ? 4 : 1.5)
                 } catch {
-                    job(id) { $0.state = "failed"; $0.error = errorText(error) }
+                    if from == era { job(id) { $0.state = "failed"; $0.error = errorText(error) } }
+                    else { job(id) { $0.state = "cancelled" }; dropJob(id, after: 1.5) }
                 }
             }
         }
@@ -461,23 +625,31 @@ final class SftpModel {
 
     /// A file to the device: this computer's straight away; a machine's fetched first (its
     /// progress in the list), then taken once its transfer is ready.
+    /// From the machine and server shown when it was tapped, and only while they are.
     func download(_ s: SftpSide, _ e: SftpEntry) {
-        let full = join(pane(s).path, e.name)
-        if s == .local { Task { await toDevice("hosts/local/file", query: ["path": full], name: e.name) }; return }
+        guard current(s, e) else { return }
+        let full = join(e.folder ?? pane(s).path, e.name), was = era, c = client, host = hostId
+        if s == .local { Task { await toDevice("hosts/local/file", query: ["path": full], name: e.name, on: c, from: was) }; return }
         Task {
+            guard was == era else { return }
             do {
-                let t = try await json("POST", "hosts/\(hostId)/fetch", body: ["path": full])
+                let t = try await json("POST", "hosts/\(host)/fetch", body: ["path": full], on: c)
+                guard was == era else { return }
                 if let id = t["id"]?.string { taking.insert(id) }
                 await refreshTransfers()
-            } catch { alert(error) }
+            } catch { if was == era { alert(error) } }
         }
     }
 
     /// Downloads the file to a folder of its own, then opens the share sheet on it.
-    private func toDevice(_ path: String, query: [String: String], name: String) async {
-        guard let client else { return }
+    /// Not begun once another machine or server is shown; one finished after that is let go of
+    /// rather than offered on the new one's page.
+    private func toDevice(_ path: String, query: [String: String], name: String, on given: APIClient?, from: Int) async {
+        guard from == era, let client = given else { return }
         let id = "device-" + UUID().uuidString
-        deviceJobs = Array(([SftpTransfer(id: id, direction: "download", name: name, percent: nil, fromDevice: false, toDevice: true)] + deviceJobs).prefix(6))
+        var j = SftpTransfer(id: id, direction: "download", name: name, percent: nil, fromDevice: false, toDevice: true)
+        j.era = from
+        deviceJobs = Array(([j] + deviceJobs).prefix(6))
         do {
             // The host's name for it, as TempCopy takes one: "." and ".." would name a folder above.
             let safe = name.replacingOccurrences(of: "/", with: "_")
@@ -486,13 +658,20 @@ final class SftpModel {
                 guard all > 0 else { return }
                 Task { @MainActor in self.job(id) { $0.percent = min(99, n * 100 / all) } }
             }
+            guard from == era else {
+                try? FileManager.default.removeItem(at: dest.deletingLastPathComponent())
+                job(id) { $0.state = "cancelled" }
+                dropJob(id, after: 1.5)
+                return
+            }
             job(id) { $0.percent = 100; $0.state = "done" }
             dropJob(id, after: 1.5)
             share = SftpShareFile(url: dest)
-        } catch let e as APIError {
-            job(id) { $0.state = "failed"; $0.error = e.message }
         } catch {
-            job(id) { $0.state = "failed"; $0.error = APIError.network(error).message }
+            // Failed after another machine or server was shown: not said on its page; it goes.
+            guard from == era else { job(id) { $0.state = "cancelled" }; dropJob(id, after: 1.5); return }
+            let said = (error as? APIError)?.message ?? APIError.network(error).message
+            job(id) { $0.state = "failed"; $0.error = said }
         }
     }
 
@@ -632,8 +811,7 @@ struct HostSftpView: View {
             }
             return true
         }
-        nonisolated(unsafe) let items = providers
-        Task { let urls = await DroppedFiles.load(items); if !urls.isEmpty { upload(s, urls, folder: folder) } }
+        model.dropFiles(s, folder: folder, providers)
         return true
     }
     private func dropTypes() -> [UTType] { [.item, UTType(Self.rowType) ?? UTType(exportedAs: Self.rowType)] }
