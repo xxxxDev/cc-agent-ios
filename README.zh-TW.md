@@ -40,7 +40,7 @@
 
 ## 需求
 
-- 一台 [CC Agent](https://github.com/xxxxDev/cc-agent) 伺服器。app 以 2026.12.14 版檢查過。
+- 一台 [CC Agent](https://github.com/xxxxDev/cc-agent) 伺服器。app 以 2026.12.16 版檢查過。
 - 要自己建置的話：裝有 Xcode 與 [XcodeGen](https://github.com/yonaskolb/XcodeGen) 的 Mac。app 以 Xcode 27.2 建置，較舊版本沒有測試過。
 - iOS 18 以上的 iPhone 或 iPad，或 Apple 晶片的 Mac。
 - 用來簽章的 Apple ID。免費帳號也可以，但 app 7 天後就打不開，要重新安裝。
