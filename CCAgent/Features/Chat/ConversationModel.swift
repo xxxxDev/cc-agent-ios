@@ -56,41 +56,89 @@ final class ConversationModel {
 
     // MARK: loading
 
-    func load(_ app: AppState, limit: Int = 30) async {
+    /// Two things are kept apart. Snapshots of the whole view (a load, an action's reply) are
+    /// numbered as they are asked: one answered after a later one was used, or after a page
+    /// was put in at either end, is older than what shows and is dropped, its error too. Where
+    /// the reader is going (a jump, back to the latest) counts on its own: only the last asked
+    /// is followed, and background reads never cancel it.
+    @ObservationIgnored private var asked = 0
+    @ObservationIgnored private var used = 0
+    @ObservationIgnored private var navs = 0
+    private func ask() -> Int { asked += 1; return asked }
+    /// Still news: nothing asked after it has been used.
+    private func fresh(_ n: Int) -> Bool { n > used }
+    private func take(_ n: Int) -> Bool { guard n > used else { return false }; used = n; return true }
+    /// The window changed under the snapshots asked before the page was (`upTo`): none of them
+    /// may cut it back. One asked while the page was on its way is newer and still counts.
+    private func windowMoved(upTo n: Int) { used = max(used, n) }
+    /// The last snapshot used, with its number: a newer-end page that reaches the end puts in
+    /// what it carried that the page did not (it came while the reader was further up).
+    @ObservationIgnored private var lastSnap: (n: Int, d: AgentDetail)?
+    /// A read to catch up after a reply that could not be shown (a newer snapshot had been), or
+    /// after an action: one at a time. `catchUpFrom` is the first snapshot number that covers
+    /// what is owed; a read on its way that was asked before it is followed by one more.
+    @ObservationIgnored private var catchingUp = false
+    /// The snapshot count when a newer-end page last reached the end: a snapshot asked while it
+    /// was on its way (after `windowMoved`) and answered after it landed is put in as one used
+    /// during the page is, so a shorter one that came back later does not cut the page.
+    @ObservationIgnored private var pageLanded = 0
+    @ObservationIgnored private var catchUpFrom = 0
+    @ObservationIgnored private var catchWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// `via`: the server a catch-up began on; once another is chosen nothing is asked of it.
+    func load(_ app: AppState, limit: Int = 30, via: APIClient? = nil) async {
+        let c = via ?? app.client
+        guard c === app.client else { return }
         var q: [String: String?] = ["limit": String(limit), "viewing": onScreen ? "1" : nil]
         if !opened { q["open"] = "1" }
+        let n = ask()
         do {
-            let d: AgentDetail = try await app.client.get("conversations/\(id)", query: q)
+            let d: AgentDetail = try await c.get("conversations/\(id)", query: q)
+            // Another server chosen meanwhile: this chat's answer is the one left's.
+            guard c === app.client, take(n) else { return }
+            lastSnap = (n, d)
             opened = true
-            apply(d, mergeNewest: true)
             error = nil
+            useSnapshot(n, d, app)
         } catch let e as APIError where e.isSignedOut { app.sessionEnded() }
-        catch let e as APIError where e.code == "CATCHING" { notice = L.t("正在讀取對話紀錄…", "Reading the transcript…") }
-        catch { self.error = msg(error) }
+        catch let e as APIError where e.code == "CATCHING" { if c === app.client, fresh(n) { notice = L.t("正在讀取對話紀錄…", "Reading the transcript…") } }
+        catch { if c === app.client, fresh(n) { self.error = msg(error) } }
     }
 
     func jump(_ app: AppState, to messageId: String) async {
         // Already here: only scrolled to, so what is loaded stays (agent-chat.js showMessage).
+        navs += 1
+        let nav = navs
         if messages.contains(where: { $0.id == messageId }) { scrollTarget = messageId; return }
+        let n = ask()
         do {
             let d: AgentDetail = try await app.client.get("conversations/\(id)", query: ["limit": "30", "around": messageId, "viewing": "1"])
+            // Another jump, or back to the latest, asked since: that one is where the reader goes.
+            guard nav == navs else { return }
+            // Asked for by the reader: used, whatever came meanwhile; reads asked before it are older.
+            used = max(used, n)
             detail = d
             messages = d.messages
             hasOlder = d.hasOlder
             hasNewer = d.hasNewer
             scrollTarget = messageId
-        } catch { self.error = msg(error) }
+        } catch { if nav == navs { self.error = msg(error) } }
     }
 
     /// Back to the newest, whatever was loaded (agent-chat.js toLatest).
     func toLatest(_ app: AppState) async {
-        guard hasNewer else { await load(app); return }
+        navs += 1
+        let nav = navs
+        guard hasNewer else { await catchUp(app); return }
+        let n = ask(), c = app.client
         do {
-            let d: AgentDetail = try await app.client.get("conversations/\(id)", query: ["limit": "30", "open": "1", "viewing": "1"])
+            let d: AgentDetail = try await c.get("conversations/\(id)", query: ["limit": "30", "open": "1", "viewing": "1"])
+            guard nav == navs, c === app.client else { return }
+            used = max(used, n)
             hasNewer = false
             messages = []
             apply(d, mergeNewest: false)
-        } catch { fail(error) }
+        } catch { if nav == navs, c === app.client { fail(error) } }
     }
 
     /// A window of this many at most: every message held costs a little at each change, so the far
@@ -129,6 +177,7 @@ final class ConversationModel {
             }
             guard messages.first?.id == head else { return }
             hasOlder = d.hasOlder
+            // Only the older end moved: a read of the newest end asked before it still counts.
             settle()
         } catch { self.error = msg(error) }
     }
@@ -162,11 +211,12 @@ final class ConversationModel {
 
     func loadNewer(_ app: AppState) async {
         guard hasNewer, !busy, let last = messages.last else { return }
+        let before = asked, c = app.client
         loadingNewer = true
         defer { loadingNewer = false }
         do {
-            let d: AgentDetail = try await app.client.get("conversations/\(id)", query: ["limit": "30", "after": last.id])
-            guard hasNewer, messages.last?.id == last.id else { return }
+            let d: AgentDetail = try await c.get("conversations/\(id)", query: ["limit": "30", "after": last.id])
+            guard c === app.client, hasNewer, messages.last?.id == last.id else { return }
             let known = Set(messages.map(\.id))
             var page = d.messages.filter { !known.contains($0.id) }, end = last.id
             grown += 1
@@ -181,15 +231,21 @@ final class ConversationModel {
             }
             guard messages.last?.id == end else { return }
             hasNewer = d.hasNewer
+            windowMoved(upTo: before)
+            if !hasNewer { pageLanded = asked }
+            dropShownPending()
+            // At the end now: a snapshot used while the page was on its way may carry more.
+            if !hasNewer, let s = lastSnap, s.n > before { putInAtEnd(s.d, app) }
             settle()
         } catch { self.error = msg(error) }
     }
 
     /// Keep older pages the reader already loaded; replace the newest window.
+    /// A message on its way stays in `pending` until it shows: reading an old window, the
+    /// snapshot that has it changes nothing on screen, so the pending one stays too.
     func apply(_ d: AgentDetail, mergeNewest: Bool) {
         detail = d
-        let sent = Set(d.messages.compactMap(\.requestId))
-        if pending.contains(where: { sent.contains($0.requestId) }) { pending.removeAll { sent.contains($0.requestId) } }
+        defer { dropShownPending() }
         if hasNewer && mergeNewest { return } // reading an old window: leave it
         if let firstNew = d.messages.first, let at = messages.firstIndex(where: { $0.id == firstNew.id }) {
             // Read again and the same: nothing is drawn again.
@@ -204,10 +260,97 @@ final class ConversationModel {
         }
     }
 
-    func applyAgentReply(_ app: AppState, _ v: JSONValue) {
-        if let data = try? JSONEncoder().encode(v), let d = try? JSONDecoder().decode(AgentDetail.self, from: data) {
-            apply(d, mergeNewest: true)
+    /// A whole view taken as snapshot `n` (a read, or an action's reply): one asked while a
+    /// newer-end page was on its way and answered after the page reached the end goes in only
+    /// where it adds to the page, so a shorter one does not cut what the page put in.
+    private func useSnapshot(_ n: Int, _ d: AgentDetail, _ app: AppState) {
+        if n <= pageLanded && !hasNewer { detail = d; putInAtEnd(d, app) } else { apply(d, mergeNewest: true) }
+    }
+
+    /// Messages sent from here that now show are no longer pending.
+    private func dropShownPending() {
+        let shown = Set(messages.compactMap(\.requestId))
+        if pending.contains(where: { shown.contains($0.requestId) }) { pending.removeAll { shown.contains($0.requestId) } }
+    }
+
+    /// A snapshot used while a newer-end page was on its way, once the page reached the end.
+    /// Its messages go in only where they add to the page: the same as the page from where they
+    /// meet, nothing changes; the snapshot holding the page's and more is put in from there;
+    /// otherwise (the page holds one the snapshot lacks: one came after it, or went before it)
+    /// which is the later cannot be told, so the chat is read once more; the page stays until then.
+    private func putInAtEnd(_ d: AgentDetail, _ app: AppState) {
+        let theirs = Set(d.messages.map(\.id))
+        if let first = d.messages.first, let at = messages.firstIndex(where: { $0.id == first.id }), messages[at...].elementsEqual(d.messages) { dropShownPending(); return }
+        if let first = d.messages.first, let at = messages.firstIndex(where: { $0.id == first.id }),
+           !messages[at...].contains(where: { !theirs.contains($0.id) }) {
+            messages.replaceSubrange(at..., with: d.messages)
+            dropShownPending()
+            return
         }
+        oweRead()
+        let c = app.client
+        Task { await runCatchUp(app, c) }
+    }
+
+    /// Read once more after an action (or a reply that could not be shown), so what shows is not
+    /// left behind it. Reads asked for at once are one read; one asked while a read is on its way
+    /// that began before is followed by another.
+    /// The reads stay with the server they were owed by (`c`): once another is chosen the
+    /// catch-up ends, and everyone waiting on it goes on.
+    func catchUp(_ app: AppState) async { oweRead(); await runCatchUp(app, app.client) }
+    private func oweRead() { catchUpFrom = max(catchUpFrom, asked + 1) }
+    private func runCatchUp(_ app: AppState, _ c: APIClient) async {
+        if catchingUp { await withCheckedContinuation { catchWaiters.append($0) }; return }
+        catchingUp = true
+        var covered = false
+        while !covered, c === app.client {
+            let n = asked + 1
+            await load(app, via: c)
+            covered = catchUpFrom <= n
+        }
+        catchingUp = false
+        let w = catchWaiters; catchWaiters = []
+        for c in w { c.resume() }
+    }
+
+    /// A request whose answer is the whole view (a profile saved or applied, the picture
+    /// changed): numbered before it is sent, so an answer that comes after a newer read was
+    /// shown does not take the page back, and the chat is read once more instead (as an
+    /// action's is). `belongs`: whether this answer is for this chat at all.
+    func viewReply(_ app: AppState, belongs: (JSONValue) -> Bool = { _ in true }, _ request: () async throws -> JSONValue) async throws -> JSONValue {
+        let n = ask(), c = app.client
+        let v = try await request()
+        // Only a whole view takes its number's place (an answer that is not one leaves reads alone);
+        // one from a server left since neither shows nor has this chat read on the new one.
+        if c === app.client, belongs(v), Self.detail(of: v) != nil { applyReply(app, v, asked: n) }
+        return v
+    }
+
+    /// A whole view handed in from outside with no request of this model's behind it: numbered
+    /// as it comes. A reply to a request goes through viewReply, numbered before it was sent.
+    func applyAgentReply(_ app: AppState, _ v: JSONValue) {
+        guard let d = Self.detail(of: v) else { return }
+        let n = ask(); _ = take(n); lastSnap = (n, d)
+        apply(d, mergeNewest: true)
+    }
+    private static func detail(of v: JSONValue) -> AgentDetail? {
+        guard let data = try? JSONEncoder().encode(v) else { return nil }
+        return try? JSONDecoder().decode(AgentDetail.self, from: data)
+    }
+    /// An answer that carries the whole view, asked as snapshot `n`: shown only if nothing newer
+    /// has been. When a newer one was, that one may have been read before this action took
+    /// effect: the chat is read once more (unless a read is already on its way), so what shows
+    /// is not left behind the action.
+    @discardableResult
+    private func applyReply(_ app: AppState, _ v: JSONValue, asked n: Int) -> Bool {
+        if take(n) {
+            if let d = Self.detail(of: v) { lastSnap = (n, d); useSnapshot(n, d, app) }
+            return true
+        }
+        oweRead()
+        let c = app.client
+        Task { await runCatchUp(app, c) }
+        return false
     }
 
     // MARK: sending
@@ -231,9 +374,11 @@ final class ConversationModel {
         if !p.attachments.isEmpty { body["attachmentIds"] = p.attachments.map(\.id) }
         if let r = p.replyTo { body["replyTo"] = r }
         if !p.mentions.isEmpty { body["mentions"] = p.mentions }
+        let c = app.client
         do {
-            _ = try await app.client.call("POST", "conversations/\(id)/messages", json: JSONBody(body))
-            await toLatest(app)
+            _ = try await c.call("POST", "conversations/\(id)/messages", json: JSONBody(body))
+            // Delivered to a server left since: the chat there is not read on the one chosen.
+            if c === app.client { await toLatest(app) }
         } catch {
             if let i = pending.firstIndex(where: { $0.id == p.id }) { pending[i].failed = msg(error) }
         }
@@ -243,11 +388,15 @@ final class ConversationModel {
 
     /// A short action whose reply is the full view.
     func action(_ app: AppState, _ name: String, _ body: JSONBody = [:]) async {
+        let n = ask(), c = app.client
         do {
-            let v = try await app.client.call("POST", "conversations/\(id)/\(name)", json: body)
-            applyAgentReply(app, v)
+            let v = try await c.call("POST", "conversations/\(id)/\(name)", json: body)
+            // Another server chosen meanwhile: the answer is the one left's; nothing is shown or read.
+            guard c === app.client else { return }
+            // Done either way; its view of the chat is shown only if no newer one has been.
+            applyReply(app, v, asked: n)
             if let w = v["warning"]?.string { notice = w }
-        } catch { fail(error) }
+        } catch { if c === app.client { fail(error) } }
     }
 
     func interrupt(_ app: AppState) async { await action(app, "interrupt") }
@@ -258,12 +407,19 @@ final class ConversationModel {
         operation = kind
         operationGeneration = agent?.generation
         defer { operation = nil; operationGeneration = nil }
-        let until = Date().addingTimeInterval(120)
+        let until = Date().addingTimeInterval(120), c = app.client
         do {
-            var v = try await app.client.call("POST", "conversations/\(id)/\(kind)", json: body)
+            var n = ask()
+            var v = try await c.call("POST", "conversations/\(id)/\(kind)", json: body)
+            // The last view shown came from a read of the chat itself: nothing more to read after.
+            var readAndShown = false
             while true {
-                applyAgentReply(app, v)
-                let a = detail?.agent
+                // Another server chosen meanwhile: the wait is over, nothing of the one left is shown.
+                guard c === app.client else { return }
+                // The wait follows this answer's agent; the chat shows it only if nothing newer came.
+                let shown = applyReply(app, v, asked: n)
+                readAndShown = readAndShown && shown
+                let a = Self.detail(of: v)?.agent ?? detail?.agent
                 if let ph = a?.phase, ["error", "stopped", "awaiting-workspace", "awaiting-confirmation"].contains(ph) {
                     throw APIError(status: 0, message: (a?.lastError?.isEmpty == false ? a!.lastError! : L.t("Agent 尚未就緒，請稍後重新確認。", "The agent is not ready. Please try again shortly.")), code: nil, retryAfter: nil, body: nil)
                 }
@@ -273,26 +429,31 @@ final class ConversationModel {
                 }
                 if Date() > until { throw APIError(status: 0, message: L.t("操作等待逾時，請查看此 Agent 狀態後再操作。", "Operation wait timed out. Check this agent before trying again."), code: nil, retryAfter: nil, body: nil) }
                 try await Task.sleep(for: .milliseconds(700))
-                v = try await app.client.get("conversations/\(id)", query: ["limit": "30"], as: JSONValue.self, timeout: 15)
+                n = ask()
+                guard c === app.client else { return }
+                v = try await c.get("conversations/\(id)", query: ["limit": "30"], as: JSONValue.self, timeout: 15)
+                readAndShown = true
             }
-            await load(app)
-        } catch { fail(error) }
+            if !readAndShown, c === app.client { await catchUp(app) }
+        } catch { if c === app.client { fail(error) } }
     }
 
     /// Asked for and answered at once: the counts come with the answer, whatever the agent is
     /// doing (agent-chat.js importHistory).
     func importHistory(_ app: AppState) async {
+        let n = ask(), c = app.client
         do {
-            let v = try await app.client.call("POST", "conversations/\(id)/import-history")
-            applyAgentReply(app, v)
+            let v = try await c.call("POST", "conversations/\(id)/import-history")
+            guard c === app.client else { return }
+            applyReply(app, v, asked: n)
             let added = v["imported"]?["added"]?.int ?? 0, removed = v["imported"]?["removed"]?.int ?? 0
             let parts = [added > 0 ? L.t("已補上 session 裡的對話", "Earlier turns added") + "（\(added)）" : nil, removed > 0 ? L.t("已移除不是對話的內容", "Start-up notes removed") + "（\(removed)）" : nil].compactMap { $0 }
             app.say(parts.isEmpty ? L.t("沒有可補的對話", "Nothing to add") : parts.joined(separator: "，"))
-            await load(app)
-        } catch { fail(error) }
+            await catchUp(app)
+        } catch { if c === app.client { fail(error) } }
     }
 
-    func stop(_ app: AppState) async { await action(app, "stop"); await load(app) }
+    func stop(_ app: AppState) async { let c = app.client; await action(app, "stop"); if c === app.client { await catchUp(app) } }
 
     func answerPermission(_ app: AppState, _ p: PermissionRequest, allow: Bool) async {
         await action(app, "permission", ["request_id": p.request_id ?? "", "generation": p.generation ?? 0, "behavior": allow ? "allow" : "deny"])
@@ -310,9 +471,10 @@ final class ConversationModel {
 
     /// nil when it did not run; else whether it opens a card in the chat (/login) rather than the terminal.
     func runCommand(_ app: AppState, _ command: String) async -> Bool? {
+        let n = ask()
         do {
             let v = try await app.client.call("POST", "conversations/\(id)/command", json: ["command": command])
-            applyAgentReply(app, v)
+            applyReply(app, v, asked: n)
             await toLatest(app)
             let card = v["command"]?["card"]
             return card.map { $0.bool ?? !$0.isNull } ?? false

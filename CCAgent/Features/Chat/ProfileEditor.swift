@@ -96,14 +96,13 @@ final class ProfileEditor {
         saving = true; error = nil
         let body = Self.changes(draft, base)
         let r: JSONValue
-        do { r = try await app.client.call("POST", "conversations/\(draftId)/profile", json: JSONBody(body)) }
+        do { r = try await model.viewReply(app) { try await app.client.call("POST", "conversations/\(draftId)/profile", json: JSONBody(body)) } }
         catch let e as APIError where e.status == 409 && e.message.lowercased().contains("profile changed") {
             saving = false
             await mergeStale(app, model, retried: retried, ask: ask, onSaved: onSaved)
             return nil
         } catch { saving = false; self.error = errorText(error); return nil }
         saving = false
-        model.applyAgentReply(app, r)
         draft["profileVersion"] = r["profileVersion"] ?? .null
         base = draft; conflicts = []
         onSaved?()
@@ -150,8 +149,7 @@ final class ProfileEditor {
             ConfirmChoice(label: needs == "idle" ? L.t("重新啟動", "Restart") : L.t("好", "OK")) {
                 Task { @MainActor in
                     do {
-                        let a = try await app.client.call("POST", "conversations/\(id)/profile-apply", json: [:])
-                        if a["id"]?.string == id { model.applyAgentReply(app, a) }
+                        let a = try await model.viewReply(app, belongs: { $0["id"]?.string == id }) { try await app.client.call("POST", "conversations/\(id)/profile-apply", json: [:]) }
                         let said = ["now": L.t("agent 已重新啟動並套用。", "The agent started again with it."), "after-reply": L.t("會在 agent 這次完成後自動重新啟動套用。", "The agent starts again with it once it is done."), "next-start": L.t("下次啟動時套用。", "Applies when it next starts.")]
                         app.say(said[a["profileApply"]?.string ?? ""] ?? L.t("設定已保存", "Settings saved"))
                     } catch { self.pageConfirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }

@@ -265,8 +265,10 @@ extension AgentProfileSheet {
             img.draw(in: CGRect(x: -(px.width - side) / 2 * k, y: -(px.height - side) / 2 * k, width: px.width * k, height: px.height * k))
         }
         do {
-            let (d, _) = try await app.client.send(app.client.makeRequest("POST", "conversations/\(id)/avatar", body: png, contentType: "application/octet-stream"))
-            if let v = try? JSONDecoder().decode(JSONValue.self, from: d) { model.applyAgentReply(app, v) }
+            _ = try await model.viewReply(app) {
+                let (d, _) = try await app.client.send(app.client.makeRequest("POST", "conversations/\(id)/avatar", body: png, contentType: "application/octet-stream"))
+                return (try? JSONDecoder().decode(JSONValue.self, from: d)) ?? .null
+            }
             app.say(L.t("Agent 圖像已更新", "Agent picture updated"))
         } catch { dialogs.alert(errorText(error)) }
     }
@@ -275,7 +277,7 @@ extension AgentProfileSheet {
         guard let id = raw["id"]?.string else { return }
         editor.confirm = ConfirmRequest(title: L.t("還原預設圖像", "Use the default picture"), text: L.t("改回預設的 Agent 圖示？", "Go back to the default agent picture?"), action: L.t("好", "OK")) {
             Task {
-                do { model.applyAgentReply(app, try await app.client.call("DELETE", "conversations/\(id)/avatar")) }
+                do { _ = try await model.viewReply(app) { try await app.client.call("DELETE", "conversations/\(id)/avatar") } }
                 catch { dialogs.alert(errorText(error)) }
             }
         }
@@ -526,9 +528,8 @@ extension AgentProfileSheet {
         let body: [String: Any] = ["on": p.on, "allow": p.allow.map { ["pairId": $0.pairId, "agentId": $0.agentId] }, "autoReply": p.autoReply]
         Task {
             await dialogs.withAdminAgain(app, L.t("跨機傳訊", "Peer messages"), { again in
-                try await app.client.call("POST", "conversations/\(id)/peer-link", json: JSONBody(body.merging(again) { $1 }))
+                try await model.viewReply(app) { try await app.client.call("POST", "conversations/\(id)/peer-link", json: JSONBody(body.merging(again) { $1 })) }
             }, done: { d in
-                model.applyAgentReply(app, d)
                 peer = PeerDraft(d["peerLink"] ?? raw["peerLink"])
                 app.say(L.t("設定已保存", "Settings saved"))
             })
