@@ -86,7 +86,7 @@ final class APIClient: @unchecked Sendable {
     /// The cookies live in this client's own memory only (an ephemeral session): nothing is
     /// written to disk or into a backup. The session survives a restart through the Keychain
     /// copy alone (restoreSession). Redirects to another origin are refused (SameOriginRedirects).
-    init(config: ServerConfig, session: URLSession? = nil) {
+    init(config: ServerConfig, session: URLSession? = nil, owns: Bool = false) {
         self.config = config
         let conf = URLSessionConfiguration.ephemeral
         conf.httpCookieAcceptPolicy = .always
@@ -95,7 +95,7 @@ final class APIClient: @unchecked Sendable {
         conf.timeoutIntervalForRequest = 30
         let own = session ?? URLSession(configuration: conf, delegate: SameOriginRedirects(origin: config.origin), delegateQueue: nil)
         self.session = own
-        self.ownSession = session == nil
+        self.ownSession = session == nil || owns
         self.cookies = own.configuration.httpCookieStorage ?? HTTPCookieStorage()
         self.userAgent = APIClient.makeUserAgent()
     }
@@ -132,6 +132,31 @@ final class APIClient: @unchecked Sendable {
         for c in cookies.cookies(for: config.baseURL) ?? [] { cookies.deleteCookie(c) }
     }
 
+    /// A client for one errand of its own (a sign-out, a QR code asked about): the same server
+    /// and transport, but a jar of its own that starts with `session` only (and this client's
+    /// CSRF token). Whatever its answers set or clear stays in that jar, never in this one.
+    func detached(session value: String?) -> APIClient {
+        let conf = URLSessionConfiguration.ephemeral
+        conf.protocolClasses = session.configuration.protocolClasses
+        conf.httpAdditionalHeaders = session.configuration.httpAdditionalHeaders
+        conf.httpCookieAcceptPolicy = .always
+        conf.httpShouldSetCookies = true
+        conf.requestCachePolicy = .reloadIgnoringLocalCacheData
+        conf.timeoutIntervalForRequest = 30
+        let own = URLSession(configuration: conf, delegate: SameOriginRedirects(origin: config.origin), delegateQueue: nil)
+        let d = APIClient(config: config, session: own, owns: true)
+        d.autoRetryLimit = autoRetryLimit
+        if let value { d.restoreSession(value) }
+        if let t = cookies.cookies(for: config.baseURL)?.first(where: { $0.name == "csrf_token" }) { d.cookies.setCookie(t) }
+        return d
+    }
+    /// The session a detached client was given, or got from the server, put in this jar in
+    /// place of any there.
+    func adoptSession(_ value: String) {
+        for c in cookies.cookies(for: config.baseURL) ?? [] where c.name == "session_id" { cookies.deleteCookie(c) }
+        restoreSession(value)
+    }
+
     // MARK: requests
 
     func url(_ path: String, query: [String: String?] = [:]) -> URL {
@@ -139,6 +164,9 @@ final class APIClient: @unchecked Sendable {
         c.path = path.hasPrefix("/") ? path : "/api/" + path
         let items = query.compactMap { k, v in v.map { URLQueryItem(name: k, value: $0) } }.sorted { $0.name < $1.name }
         c.queryItems = items.isEmpty ? nil : items
+        // URLComponents leaves "+" as it is, which the server's query parser reads as a space:
+        // a path "A+B.txt" would be "A B.txt" there. Every "+" left is a value's own.
+        if let q = c.percentEncodedQuery, q.contains("+") { c.percentEncodedQuery = q.replacingOccurrences(of: "+", with: "%2B") }
         return c.url!
     }
 

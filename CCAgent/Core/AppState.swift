@@ -176,6 +176,9 @@ final class AppState {
     /// False until an address is given: the sign-in page asks for it first.
     private(set) var hasServer: Bool
 
+    /// How a server's client is made (another session in tests).
+    @ObservationIgnored var makeClient: (ServerConfig) -> APIClient = { APIClient(config: $0) }
+
     init(config: ServerConfig? = .load()) {
         // Until an address is given nothing is sent: bootstrap stops at the sign-in page.
         let c = config ?? ServerConfig(baseURL: URL(string: "about:blank")!)
@@ -201,10 +204,12 @@ final class AppState {
             forgetSession()
         }
         stopLive()
+        // A check of the server before resting between tries ends now (it sees the client changed).
+        nap?.cancel()
         config = next
         config.save()
         hasServer = true
-        client = APIClient(config: config)
+        client = makeClient(config)
         user = nil
         phase = .checking
         Task { await bootstrap() }
@@ -230,20 +235,32 @@ final class AppState {
 
     /// GET /auth/verify; only 401/403 means signed out (the PWA's rule, js/auth.js verifyAuth).
     /// One check at a time.
+    /// A check still on its way for a server left behind is not waited for: it ends by itself
+    /// (it sees the client changed) and this server is checked at once.
     func bootstrap() async {
         guard hasServer else { phase = .signedOut; return }
         watchNetwork()
-        if checking == nil { checking = Task { await check(); checking = nil } }
-        await checking?.value
+        let c = client
+        // A check begun before a sign-out ends by itself (it sees `outs` changed): not waited for.
+        if let t = checking, checkingFor === c, checkingOuts == outs { await t.value; return }
+        let t = Task { await check(c) }
+        checking = t; checkingFor = c; checkingOuts = outs
+        await t.value
+        if checking == t { checking = nil; checkingFor = nil }
     }
+    @ObservationIgnored private weak var checkingFor: APIClient?
+    @ObservationIgnored private var checkingOuts = 0
 
     /// A device that remembers an account opens the app with it at once and checks behind it;
     /// while checks fail the note shows and they keep being asked, 1 s doubling to 8 s. Only a
     /// device never signed in waits on the start page, and after 90 s shows the sign-in.
     /// Signing out or in while a check is on its way: its answer is the old session's, asked again.
-    private func check() async {
-        if let saved = Keychain.load(account: keychainAccount) { client.restoreSession(saved) }
-        guard client.sessionCookie != nil else { phase = .signedOut; return }
+    private func check(_ c: APIClient) async {
+        guard c === client else { return }
+        if let saved = Keychain.load(account: keychainAccount) { c.restoreSession(saved) }
+        guard c.sessionCookie != nil else { phase = .signedOut; return }
+        // A sign-out from here on ends this check: before each ask, after each answer, after each rest.
+        let outs0 = outs
         var shown = phase == .signedIn
         if !shown, let u = remembered {
             user = u
@@ -253,9 +270,11 @@ final class AppState {
         let deadline = Date().addingTimeInterval(90)
         var wait = 1.0
         while true {
+            guard c === client, outs == outs0 else { return }
             let sent = signIns
             do {
-                let r: AuthReply = try await client.get("auth/verify", timeout: 8)
+                let r: AuthReply = try await c.get("auth/verify", timeout: 8)
+                guard c === client, outs == outs0 else { return }
                 if sent != signIns { continue }
                 connectionTrouble = false
                 // Signed out while this check was on its way: its answer does not sign back in.
@@ -263,10 +282,12 @@ final class AppState {
                 if let u = r.user { signedIn(u) } else { remember(nil); user = nil; phase = .signedOut }
                 return
             } catch let e as APIError where e.status == 401 || e.status == 403 {
+                guard c === client, outs == outs0 else { return }
                 if sent != signIns { continue }
                 connectionTrouble = false
                 forgetSession(); user = nil; phase = .signedOut; return
             } catch {
+                guard c === client, outs == outs0 else { return }
                 if sent != signIns { continue }
                 if shown {
                     if phase != .signedIn { connectionTrouble = false; return }
@@ -275,6 +296,7 @@ final class AppState {
                 else { phase = .checking }
                 let t = Task { _ = try? await Task.sleep(for: .seconds(wait)) }
                 nap = t; await t.value; nap = nil
+                guard c === client, outs == outs0 else { return }
                 wait = min(wait * 2, 8)
             }
         }
@@ -299,19 +321,41 @@ final class AppState {
 
     @ObservationIgnored private var rechecking = false
     /// One quiet ask with the kept session; the sign-in page stays unless it answers.
+    /// Its answer counts only for the session it asked about: another server, or a sign-in or
+    /// out meanwhile (signIns), and it is dropped.
     private func recheck() async {
-        if let saved = Keychain.load(account: keychainAccount) { client.restoreSession(saved) }
+        let c = client, mine = signIns, outs0 = outs
+        // Only with a kept session (signing out removes it first).
+        guard let saved = Keychain.load(account: keychainAccount) else { return }
+        c.restoreSession(saved)
         do {
-            let r: AuthReply = try await client.get("auth/verify", timeout: 8)
-            if let u = r.user, phase == .signedOut { signedIn(u) }
+            let r: AuthReply = try await c.get("auth/verify", timeout: 8)
+            if c === client, mine == signIns, outs == outs0, let u = r.user, phase == .signedOut { signedIn(u) }
         } catch let e as APIError where e.status == 401 || e.status == 403 {
-            forgetSession()
+            if c === client, mine == signIns, outs == outs0 { forgetSession() }
         } catch {}
     }
 
+    /// A sign-in step on the server it began on: its answer, or its error, counts only while that
+    /// server is still the one in use (another chosen meanwhile, it is CancellationError).
+    private func on<T>(_ c: APIClient, _ step: () async throws -> T) async throws -> T {
+        do {
+            let v = try await step()
+            guard c === client else { throw CancellationError() }
+            return v
+        } catch {
+            guard c === client else { throw CancellationError() }
+            throw error
+        }
+    }
+
     func login(username: String, password: String) async throws -> LoginOutcome {
-        await client.ensureCSRF()
-        let r: AuthReply = try await client.call("POST", "auth/login", json: ["username": username, "password": password])
+        let c = client
+        let r: AuthReply = try await on(c) {
+            await c.ensureCSRF()
+            guard c === self.client else { throw CancellationError() }
+            return try await c.call("POST", "auth/login", json: ["username": username, "password": password])
+        }
         if r.step == "code", let t = r.ticket { return .needCode(ticket: t) }
         guard let u = r.user else { throw APIError(status: 0, message: L.t("登入回應缺少使用者", "Sign-in reply had no user"), code: nil, retryAfter: nil, body: nil) }
         signedIn(u)
@@ -319,7 +363,8 @@ final class AppState {
     }
 
     func submitCode(ticket: String, code: String) async throws {
-        let r: AuthReply = try await client.call("POST", "auth/login/code", json: ["ticket": ticket, "code": code])
+        let c = client
+        let r: AuthReply = try await on(c) { try await c.call("POST", "auth/login/code", json: ["ticket": ticket, "code": code]) }
         guard let u = r.user else { throw APIError(status: 0, message: L.t("登入回應缺少使用者", "Sign-in reply had no user"), code: nil, retryAfter: nil, body: nil) }
         signedIn(u)
     }
@@ -327,26 +372,61 @@ final class AppState {
     // QR sign-in, the login page's side (qrLogin.js): a request shown as a code, asked about until a phone answers.
     struct QRSignIn: Decodable { let id: String; let poll: String; let code: String?; let expiresIn: Int }
     func startQR(username: String) async throws -> QRSignIn {
-        await client.ensureCSRF()
-        return try await client.call("POST", "auth/qr/start", json: username.isEmpty ? [:] : ["username": username])
+        let c = client
+        return try await on(c) {
+            await c.ensureCSRF()
+            guard c === self.client else { throw CancellationError() }
+            return try await c.call("POST", "auth/qr/start", json: username.isEmpty ? [:] : ["username": username])
+        }
     }
-    /// approved (and signed in), denied, expired, unknown or waiting.
-    func pollQR(_ q: QRSignIn) async throws -> String {
+    /// approved (and signed in), denied, expired, unknown or waiting. Asked only of the server
+    /// that made the request (`issuer`, the client startQR used): another one chosen since, or
+    /// the same address saved again, and nothing is sent.
+    /// Asked in a jar of its own: the session an approval sets lands there, and is moved into the
+    /// app's client only when this poll still stands as it ends: not cancelled (the box gone, a
+    /// new code), the same server, and no sign-in or out since it was sent. Otherwise it is let
+    /// go of with that jar, and the session in use, whoever's, is left as it is.
+    func pollQR(_ q: QRSignIn, issuer: APIClient) async throws -> String {
         struct Reply: Decodable { let status: String; let user: User? }
-        let (d, _) = try await client.send(client.makeRequest("GET", "auth/qr/poll", query: ["id": q.id], headers: ["X-QR-Poll": q.poll]))
-        let r: Reply = try client.decode(d)
-        if r.status == "approved", let u = r.user { signedIn(u) }
+        let c = issuer
+        guard c === client else { throw CancellationError() }
+        let mine = signIns, own = c.detached(session: nil)
+        let (d, _) = try await on(c) { try await own.send(own.makeRequest("GET", "auth/qr/poll", query: ["id": q.id], headers: ["X-QR-Poll": q.poll])) }
+        if Task.isCancelled || mine != signIns { throw CancellationError() }
+        let r: Reply = try c.decode(d)
+        if r.status == "approved", let u = r.user {
+            if let s = own.sessionCookie { c.adoptSession(s) }
+            signedIn(u)
+        }
         return r.status
     }
 
+    /// Signed out here at once: the account, the kept session and its cookie, the login key and
+    /// the live line of this server go before the server is told, so no check or reply on its
+    /// way can bring them back, and a check resting between tries ends. The server is told in a
+    /// jar of its own holding only the session being signed out of (its CSRF token is fetched
+    /// there too): a sign-in meanwhile is never sent as the one to end, and what the server's
+    /// answer clears is that jar alone. With no session there is nothing to tell.
     func logout() async {
-        signIns += 1
-        _ = try? await client.call("POST", "auth/logout")
+        signIns += 1; outs += 1
+        let c = client, origin = config.origin
+        let ending = c.sessionCookie ?? Keychain.load(account: origin)
+        let away = ending.map { c.detached(session: $0) }
+        c.clearCookies()
+        // A client of its own from here on: an answer still on its way to the old one (a cookie
+        // the server refreshes on any signed-in request) lands in the old jar, not in this one.
+        client = makeClient(config)
+        nap?.cancel()
         // Signing out on the phone unbinds it on the server: its login key is no good any more.
-        Keychain.delete(account: "loginKey " + config.origin)
-        forgetSession()
+        Keychain.delete(account: "loginKey " + origin)
+        remember(nil)
+        connectionTrouble = false
+        stopLive()
+        Keychain.delete(account: origin)
+        PreviewFile.clearCache()
         user = nil
         phase = .signedOut
+        if let away { _ = try? await away.call("POST", "auth/logout") }
     }
 
     private func signedIn(_ u: User) {
@@ -374,22 +454,24 @@ final class AppState {
     func sessionEnded() {
         guard phase == .signedIn, !verifying else { return }
         verifying = true
-        let mine = signIns
+        let mine = signIns, c = client
         Task {
             defer { verifying = false }
             do {
-                let r: AuthReply = try await client.get("auth/verify", timeout: 8)
-                // Signed out, or in again, meanwhile: this answer is the old sign-in's.
-                guard mine == signIns, phase == .signedIn else { return }
+                let r: AuthReply = try await c.get("auth/verify", timeout: 8)
+                // Signed out, or in again, or another server, meanwhile: this answer is the old sign-in's.
+                guard mine == signIns, c === client, phase == .signedIn else { return }
                 if let u = r.user { user = u; remember(u); if live?.isConnected != true { try? await Task.sleep(for: .seconds(2)); if phase == .signedIn, mine == signIns { startLive() } }; return }
             } catch let e as APIError where e.status == 401 || e.status == 403 {
             } catch { return }
-            guard mine == signIns, phase == .signedIn else { return }
+            guard mine == signIns, c === client, phase == .signedIn else { return }
             forgetSession(); user = nil; phase = .signedOut
         }
     }
     @ObservationIgnored private var verifying = false
     @ObservationIgnored private var signIns = 0
+    /// Counts sign-outs: a check that was on its way across one changes nothing, and asks no more.
+    @ObservationIgnored private var outs = 0
 
     // MARK: live updates
 

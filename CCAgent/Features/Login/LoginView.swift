@@ -14,6 +14,9 @@ struct LoginView: View {
     @State private var pageWidth: CGFloat = 0
     /// The address typed on the first start, before any is kept.
     @State private var address = ""
+    /// Counts the servers chosen here: a step begun on the one before neither ends this one's
+    /// wait nor leaves its words on it.
+    @State private var flow = 0
     @FocusState private var focus: Field?
     enum Field { case server, user, pass, code }
 
@@ -56,6 +59,8 @@ struct LoginView: View {
                 }
             }
             .sheet(isPresented: $showServer) { ServerAddressSheet() }
+            // Another server: the steps begun on the one before are over (AppState drops their answers).
+            .onChange(of: app.config.origin) { _, _ in flow += 1; busy = false; startOver(nil) }
             // No keyboard on arrival: the PWA's login page waits for a tap (LoginPage.vue).
         }
     }
@@ -166,12 +171,14 @@ struct LoginView: View {
     private func next() {
         guard !busy, !username.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         busy = true; error = nil
+        let n = flow, c = app.client
         Task {
-            defer { busy = false }
-            do { _ = try await app.client.call("POST", "auth/login/start", json: ["username": username.trimmingCharacters(in: .whitespaces)]) }
-            catch let e as APIError where e.status == 429 { error = Self.tooMany; return }
-            catch let e as APIError where ["INVALID_HOST", "ORIGIN_NOT_ALLOWED"].contains(e.code ?? "") { error = e.message; return }
+            defer { if n == flow { busy = false } }
+            do { _ = try await c.call("POST", "auth/login/start", json: ["username": username.trimmingCharacters(in: .whitespaces)]) }
+            catch let e as APIError where e.status == 429 { if n == flow { error = Self.tooMany }; return }
+            catch let e as APIError where ["INVALID_HOST", "ORIGIN_NOT_ALLOWED"].contains(e.code ?? "") { if n == flow { error = e.message }; return }
             catch {}
+            guard n == flow else { return }
             nameGiven = true
             focus = .pass
         }
@@ -183,23 +190,28 @@ struct LoginView: View {
     private func signIn() {
         guard !busy else { return }
         busy = true; error = nil
+        let n = flow
         Task {
-            defer { busy = false }
+            defer { if n == flow { busy = false } }
             do {
                 switch try await app.login(username: username.trimmingCharacters(in: .whitespaces), password: password) {
                 case .signedIn: password = ""
-                case .needCode(let t): ticket = t; focus = .code
+                case .needCode(let t): if n == flow { ticket = t; focus = .code }
                 }
-            } catch { self.error = Self.message(error) }
+            } catch is CancellationError {
+            } catch { if n == flow { self.error = Self.message(error) } }
         }
     }
 
     private func submitCode(_ t: String) {
         guard !busy else { return }
         busy = true; error = nil
+        let n = flow
         Task {
-            defer { busy = false }
+            defer { if n == flow { busy = false } }
             do { try await app.submitCode(ticket: t, code: code.trimmingCharacters(in: .whitespaces)); password = "" }
+            catch is CancellationError {}
+            catch _ where n != flow {}
             catch let e as APIError where e.code == "TICKET_GONE" {
                 // Five wrong codes, or five minutes: from the start again.
                 startOver(L.t("請重新輸入帳號密碼", "Enter your username and password again"))
@@ -232,6 +244,8 @@ struct QRSignInBox: View {
     @Environment(AppState.self) private var app
     @Environment(\.scenePhase) private var phase
     @State private var request: AppState.QRSignIn?
+    /// The server's client that made `request`: it alone is asked about it.
+    @State private var issuer: APIClient?
     @State private var image: UIImage?
     @State private var state = "loading"
     @State private var left = 60
@@ -271,19 +285,26 @@ struct QRSignInBox: View {
         var polled = 0
         while !Task.isCancelled {
             if phase == .background { request = nil; state = "loading"; await pause(1); continue }
-            guard let q = request else {
+            // Another server, or the same address saved again: this request is not its.
+            if let i = issuer, i !== app.client { request = nil; issuer = nil; state = "loading" }
+            guard let q = request, let from = issuer else {
                 do {
+                    let c = app.client
                     let made = try await app.startQR(username: username)
-                    request = made; left = made.expiresIn; polled = 0
+                    guard !Task.isCancelled else { return }
+                    request = made; issuer = c; left = made.expiresIn; polled = 0
                     image = qrImage(app.config.origin + "/?qr=" + made.id.urlPath)
                     state = "waiting"
+                } catch is CancellationError { continue
                 } catch { state = "error"; await pause(60) }
                 continue
             }
             await pause(1)
+            // Gone from the screen while waiting (the sleep's cancel is not thrown on): nothing more is asked.
+            if Task.isCancelled { return }
             left -= 1; polled += 1
             if left <= 0 { request = nil; continue }
-            guard polled % 2 == 0, let status = try? await app.pollQR(q) else { continue }
+            guard polled % 2 == 0, let status = try? await app.pollQR(q, issuer: from) else { continue }
             switch status {
             case "approved": return
             case "denied": state = "denied"; request = nil; await pause(3)
