@@ -56,6 +56,16 @@ struct SettingsView: View {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") + " (" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") + ")"
     }
 
+    /// The line under the page, like the web's "CC Agent © 2026 · <build>": the app's own version
+    /// first, then the server's on a line of its own so the two are not mistaken for each other.
+    static let edition: String? = nil
+    static func footer(app: String, build: String, server: String?) -> String {
+        var top = "CC Agent © 2026 · v" + app + (build.isEmpty ? "" : " (" + build + ")")
+        if let e = edition { top += " · " + e }
+        guard let s = server, !s.isEmpty else { return top }
+        return top + "\n" + L.t("伺服器 ", "Server ") + s
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             SPage(title: L.t("設定", "Settings"), tab: "settings") {
@@ -93,7 +103,9 @@ struct SettingsView: View {
                     }
                     .accessibilityIdentifier("settings.logout")
                 }
-                Text("CC Agent © 2026 · " + appVersion + (app.serverBuild.map { " · " + $0 } ?? ""))
+                Text(Self.footer(app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
+                                 build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
+                                 server: app.serverBuild))
                     .font(.system(size: 14)).foregroundStyle(DP.rowText)
                     .multilineTextAlignment(.center).frame(maxWidth: .infinity)
                     .padding(.horizontal, DP.hInset).padding(.top, 35)
