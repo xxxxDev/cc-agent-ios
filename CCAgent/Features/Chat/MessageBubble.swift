@@ -37,6 +37,8 @@ extension Message {
         if role == "user", limitResume == true { return ChatCardInfo(icon: "arrow_clockwise", name: L.t("自動喚醒", "Woken automatically"), warn: true) }
         if role == "user", loginNotice == true { return ChatCardInfo(icon: "checkmark_circle", name: L.t("已通知 Agent", "Agent told")) }
         if role == "user", wrapUp == true { return ChatCardInfo(icon: "checkmark_seal", name: L.t("收尾檢查", "Wrap-up check")) }
+        // The reminder that sent messages are still unanswered: a card, not the owner's bubble.
+        if role == "user", relayWait != nil { return ChatCardInfo(icon: "bell", name: L.t("自動提醒", "Reminder"), quiet: true) }
         if role == "system", notice == "limit" {
             // A passing API error is said as such, not as a usage limit.
             if let e = apiError, !e.isEmpty { return ChatCardInfo(icon: "exclamationmark_triangle", name: L.t("伺服器暫時出錯", "Server error"), warn: true) }

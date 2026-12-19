@@ -175,6 +175,8 @@ struct Message: Codable, Sendable, Hashable, Identifiable {
     @Lenient var limitResume: Bool?
     @Lenient var apiError: String?
     @Lenient var wrapUp: Bool?
+    /// CC Agent's reminder that sent messages are still unanswered (message ids).
+    @Lenient var relayWait: JSONValue?
     // Group rooms
     @Lenient var agentId: String?
     @Lenient var agentTitle: String?
