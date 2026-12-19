@@ -102,9 +102,12 @@ struct ChatFileDrop: DropDelegate {
     func dropExited(info: DropInfo) { count = nil }
     func performDrop(info: DropInfo) -> Bool {
         count = nil
-        nonisolated(unsafe) let items = info.itemProviders(for: [.item])
-        let take = take
-        Task { @MainActor in let urls = await DroppedFiles.load(items); if !urls.isEmpty { take(urls) } }
+        Self.accept(info.itemProviders(for: [.item]), take: take)
         return true
+    }
+    /// The dropped items read, then handed to `take` (bound before they were read).
+    static func accept(_ providers: [NSItemProvider], take: @escaping @MainActor ([URL]) -> Void) {
+        nonisolated(unsafe) let items = providers
+        Task { @MainActor in let urls = await DroppedFiles.load(items); if !urls.isEmpty { take(urls) } }
     }
 }

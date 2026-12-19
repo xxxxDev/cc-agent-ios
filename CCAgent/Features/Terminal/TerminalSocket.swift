@@ -10,6 +10,10 @@ final class TerminalSocket: NSObject {
     /// The status line's words, as the page writes them (translated when shown).
     private(set) var status = "正在附接終端…"
     private(set) var open = false
+    /// Takes input now: the line open and attached (a refusal the server sent leaves it open).
+    var ready: Bool { open && status == "終端已連線" }
+    /// Counts the times the line came up: input meant for one that has gone is not sent on the next.
+    private(set) var line = 0
     /// Where the screen's bytes go, and the screen cleared for a new attach.
     @ObservationIgnored var onData: ((String) -> Void)?
     @ObservationIgnored var onReset: (() -> Void)?
@@ -43,7 +47,9 @@ final class TerminalSocket: NSObject {
 
     // MARK: what the pane calls
 
+    /// Also after close(): the same pane seen again attaches again.
     func start() {
+        disposed = false
         watchdog?.cancel()
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
@@ -88,6 +94,24 @@ final class TerminalSocket: NSObject {
         sendJSON(["type": "input", "data": data])
     }
 
+    /// Each part in turn on line `on` (as `line` was when it was asked), only while that line is
+    /// still up and attached. sent: every part went out; notSent: none did (the line had gone);
+    /// unsure: the line went while they were going out.
+    func deliver(_ parts: [String], on want: Int) async -> TerminalDelivery {
+        guard ready, line == want, let t = task else { return .notSent }
+        var went = 0
+        for d in parts where !d.isEmpty {
+            // Each part only while the same line is still up (the next part, Enter, never goes on another).
+            guard ready, line == want, task === t else { return went == 0 ? .notSent : .unsure }
+            guard let s = try? JSONSerialization.data(withJSONObject: ["type": "input", "data": d]).utf8 else { return went == 0 ? .notSent : .unsure }
+            let failed: Bool = await withCheckedContinuation { done in t.send(.string(s)) { e in done.resume(returning: e != nil) } }
+            // The first part refused: nothing went (no Enter after it). A later one: some did.
+            if failed { return went == 0 ? .notSent : .unsure }
+            went += 1
+        }
+        return .sent
+    }
+
     func resize(cols: Int, rows: Int) {
         guard open else { return }
         sendJSON(["type": "resize", "cols": cols, "rows": rows])
@@ -98,6 +122,7 @@ final class TerminalSocket: NSObject {
         background = true
         let old = task
         task = nil; open = false
+        status = "終端已離線"
         retryTask?.cancel(); retryTask = nil
         old?.cancel(with: .goingAway, reason: nil)
     }
@@ -114,6 +139,7 @@ final class TerminalSocket: NSObject {
         watchdog?.cancel(); retryTask?.cancel()
         task?.cancel(with: .goingAway, reason: nil)
         task = nil; open = false
+        status = "終端已離線"
         session?.invalidateAndCancel()
     }
 
@@ -145,6 +171,7 @@ final class TerminalSocket: NSObject {
     fileprivate func opened(_ t: URLSessionWebSocketTask) {
         guard t === task else { return }
         openedAt = Date(); open = true
+        line += 1
         status = "終端已連線"
         lastHeard = Date()
         if let s = currentSize?() { resize(cols: s.cols, rows: s.rows) }
@@ -197,6 +224,7 @@ func terminalStatusText(_ s: String) -> String {
     let english: [String: String] = [
         "正在附接終端…": "Attaching terminal…",
         "終端已連線": "Terminal connected",
+        "終端已離線": "Terminal disconnected",
         "終端已離線，可重新附接": "Terminal disconnected. You can reattach.",
         "終端已離線，正在重新連線…": "Terminal disconnected. Reconnecting…",
         "附接失敗，請確認登入與連線，正在重新連線…": "Attachment failed. Check your sign-in and connection. Reconnecting…",
@@ -207,3 +235,8 @@ func terminalStatusText(_ s: String) -> String {
     guard L.english else { return s }
     return english[s] ?? s
 }
+
+/// How input given to a terminal line went.
+enum TerminalDelivery: Equatable { case sent, notSent, unsure }
+
+private extension Data { var utf8: String? { String(data: self, encoding: .utf8) } }

@@ -21,17 +21,14 @@ struct TerminalPane: View {
     @State private var screen: TerminalScreen
     @State private var socket: TerminalSocket
     @State private var composing = false
-    @State private var draft = ""
     @State private var keyPage: Int? = 0
     @State private var keyboard = KeyboardWatch.shared
     @FocusState private var draftFocused: Bool
     @State private var sender = TerminalFileSender()
     @State private var dropping: Int?
     @Environment(\.terminalDrag) private var pageDrag
-    /// The box's own attachments, in it until it is sent.
-    @State private var attached: [DraftFile] = []
-    @State private var attachedURLs: [UUID: URL] = [:]
-    @State private var uploading = false
+    /// The box's words and attachments, in it until they are sent.
+    @State private var box = TerminalDraft()
 
     init(client: APIClient, path: String, label: String? = nil, folder: String? = nil, claude: Bool = false, autofocus: Bool = true, files: TerminalFileTarget? = nil) {
         self.path = path; self.label = label; self.folder = folder; self.claude = claude; self.autofocus = autofocus; self.files = files
@@ -40,7 +37,7 @@ struct TerminalPane: View {
     }
 
     private var bg: Color { screen.background }
-    private var connected: Bool { socket.status == "終端已連線" }
+    private var connected: Bool { socket.ready }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -48,7 +45,6 @@ struct TerminalPane: View {
             TerminalScreenView(screen: screen)
                 .background(bg)
                 .accessibilityIdentifier("terminal.screen")
-                .onDrop(of: files == nil ? [] : [.item], delegate: ChatFileDrop(count: Binding(get: { dropping }, set: { dropping = $0; pageDrag?.wrappedValue = $0 })) { urls in Task { await give(urls) } })
                 .overlay { if dropping != nil, pageDrag == nil { dropHint } }
                 .overlay(alignment: .bottomTrailing) {
                     if !sender.sending.isEmpty {
@@ -62,10 +58,14 @@ struct TerminalPane: View {
             if !keyboard.hardware { keys }
         }
         .background(bg.ignoresSafeArea())
-        .task { await start() }
+        .task { armDrops(files); await start() }
         .onChange(of: app.terminalThemeTick) { _, _ in Task { screen.applyTheme(await TerminalTheme.load(app)) } }
-        .onDisappear { socket.close(); sender.leave(); TempCopy.remove(Array(attachedURLs.values)) }
-        .onChange(of: files, initial: true) { _, f in if case .agent = f { screen.takesFiles = true } else { screen.takesFiles = false } }
+        // The drop target's closures hold this pane (and with it the screen): let go of them here.
+        .onDisappear { socket.close(); unhook(); sender.leave(); box.dropCopies(); screen.drops.take = nil; screen.drops.count = { _ in } }
+        .onChange(of: files, initial: true) { _, f in
+            if case .agent = f { screen.takesFiles = true } else { screen.takesFiles = false }
+            armDrops(f)
+        }
         .alert("CC Agent", isPresented: Binding(get: { sender.problem != nil }, set: { if !$0 { sender.problem = nil } })) {
             Button(L.t("好", "OK"), role: .cancel) {}
         } message: { Text(sender.problem ?? "") }
@@ -76,18 +76,25 @@ struct TerminalPane: View {
         }
     }
 
+    /// The screen and its line each hold the other only weakly; out of sight neither holds the
+    /// view's own state (unhook), so a closed terminal goes with its page.
     private func start() async {
         sender.back()
-        screen.onInput = { [socket] d in socket.send(d) }
+        screen.onInput = { [weak socket] d in socket?.send(d) }
         screen.onFiles = { urls in Task { await give(urls) } }
-        screen.onFilesUnread = { sender.problem = L.t("無法放到終端機", "Could not put it in the terminal") }
-        screen.onSize = { [socket] c, r in socket.resize(cols: c, rows: r) }
-        socket.onData = { [screen] d in screen.write(d) }
-        socket.onReset = { [screen] in screen.reset() }
-        socket.currentSize = { [screen] in screen.size }
+        screen.onFilesUnread = { [weak sender] in sender?.problem = L.t("無法放到終端機", "Could not put it in the terminal") }
+        screen.onSize = { [weak socket] c, r in socket?.resize(cols: c, rows: r) }
+        socket.onData = { [weak screen] d in screen?.write(d) }
+        socket.onReset = { [weak screen] in screen?.reset() }
+        socket.currentSize = { [weak screen] in screen?.size }
         socket.start()
         if autofocus { screen.focus() }
         screen.applyTheme(await TerminalTheme.load(app))
+    }
+
+    private func unhook() {
+        screen.onInput = nil; screen.onFiles = nil; screen.onFilesUnread = nil; screen.onSize = nil
+        socket.onData = nil; socket.onReset = nil; socket.currentSize = nil
     }
 
     // MARK: the status line
@@ -122,32 +129,47 @@ struct TerminalPane: View {
 
     // MARK: the chat's box over the keys
 
-    private var canSend: Bool { connected && !uploading && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attached.isEmpty) }
+    private var canSend: Bool { connected && !box.uploading && (!box.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !box.files.isEmpty) }
+    /// The web view's drop target pointed at this pane (again when it is shown again: leaving
+    /// lets go of it, see onDisappear); none while the pane takes no files.
+    private func armDrops(_ f: TerminalFileTarget?) {
+        screen.drops.count = { n in dropping = n; pageDrag?.wrappedValue = n }
+        screen.drops.take = f == nil ? nil : { providers in
+            // Bound as it is let go of: the file comes after, maybe on a line opened since.
+            let at = TerminalLanding(socket: socket, composing: composing)
+            ChatFileDrop.accept(providers) { urls in Task { await give(urls, landing: at) } }
+        }
+    }
+
     private var takesAttachments: Bool { if case .agent = files { return true } else { return false } }
 
     /// Files dropped or pasted on the terminal: up, then their paths typed in, or put in the box.
-    private func give(_ urls: [URL]) async {
+    /// Typed only on the line that was up when they were dropped (`landing`, taken then; a paste
+    /// is taken as it comes): one opened since gets nothing.
+    private func give(_ urls: [URL], landing: TerminalLanding? = nil) async {
         defer { TempCopy.remove(urls) }
+        let at = landing ?? TerminalLanding(socket: socket, composing: composing)
         switch files {
         case .agent(let id):
-            let r = await sender.toAgent(app, id, urls)
-            if !r.text.isEmpty, !type(r.text) { sender.forget(app, id, r.ids) }
+            await sender.give(app, id, urls) { t in await type(t, on: at) }
         case .host(let id, let cwd):
             let t = await sender.toHost(app, id, cwd: cwd, urls)
-            if !t.isEmpty, !type(t) { sender.problem = L.t("終端機尚未連線，路徑沒有打進去", "The terminal is not connected; the path was not typed") }
+            guard !t.isEmpty else { break }
+            switch await type(t, on: at) {
+            case .sent: break
+            case .notSent: sender.problem = L.t("終端機尚未連線，路徑沒有打進去", "The terminal is not connected; the path was not typed")
+            case .unsure: sender.problem = TerminalDraft.unsure
+            }
         case nil: break
         }
     }
 
-    private func type(_ text: String) -> Bool {
-        if composing {
-            draft += (draft.isEmpty || draft.last?.isWhitespace == true ? "" : " ") + text
+    private func type(_ text: String, on at: TerminalLanding) async -> TerminalDelivery {
+        let insert: ((String) -> Void)? = at.intoBox ? { t in
+            box.text += (box.text.isEmpty || box.text.last?.isWhitespace == true ? "" : " ") + t
             draftFocused = true
-            return true
-        }
-        guard connected else { return false }
-        screen.paste(text)
-        return true
+        } : nil
+        return await TerminalInput.drop(text, insert: insert, screen: screen, socket: socket, on: at.line)
     }
 
     private var dropHint: some View {
@@ -166,27 +188,11 @@ struct TerminalPane: View {
         .padding(12).allowsHitTesting(false)
     }
 
-    private func attach(_ urls: [URL]) {
-        for u in urls {
-            let d = DraftFile(name: u.lastPathComponent)
-            d.size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? nil
-            if UTType(filenameExtension: u.pathExtension)?.conforms(to: .image) == true {
-                d.thumb = UIImage(contentsOfFile: u.path)?.preparingThumbnail(of: CGSize(width: 96, height: 96))
-            }
-            attachedURLs[d.id] = u
-            attached.append(d)
-        }
-    }
-    private func detach(_ d: DraftFile) {
-        attached.removeAll { $0.id == d.id }
-        if let u = attachedURLs.removeValue(forKey: d.id) { TempCopy.remove([u]) }
-    }
-
     private var compose: some View {
         VStack(spacing: 6) {
-            if !attached.isEmpty {
+            if !box.files.isEmpty {
                 ScrollView(.horizontal) {
-                    HStack(spacing: 8) { ForEach(attached) { d in DraftChip(draft: d, waiting: true) { if !uploading { detach(d) } } } }.padding(.horizontal, 12)
+                    HStack(spacing: 8) { ForEach(box.files) { d in DraftChip(draft: d, waiting: true) { if !box.uploading { box.detach(d) } } } }.padding(.horizontal, 12)
                 }
                 .scrollIndicators(.hidden)
                 .environment(\.colorScheme, .dark)
@@ -198,10 +204,10 @@ struct TerminalPane: View {
 
     private var composeBox: some View {
         ComposerLayout(tall: draftFocused, start: 46) {
-            UploadMenu(picked: attach) { F7("plus", size: 24).foregroundStyle(.white.opacity(takesAttachments && !uploading ? 1 : 0.35)).frame(width: 40, height: 40).contentShape(Circle()) }
-                .disabled(!takesAttachments || uploading)
+            UploadMenu(picked: { box.attach($0) }) { F7("plus", size: 24).foregroundStyle(.white.opacity(takesAttachments && !box.uploading ? 1 : 0.35)).frame(width: 40, height: 40).contentShape(Circle()) }
+                .disabled(!takesAttachments || box.uploading)
                 .accessibilityLabel(L.t("加入附件", "Add attachments")).accessibilityIdentifier("terminal.attach")
-            TextField(L.t("訊息或指令", "Message or command"), text: $draft, axis: .vertical)
+            TextField(L.t("訊息或指令", "Message or command"), text: Bindable(box).text, axis: .vertical)
                 .font(.system(size: 17)).foregroundStyle(.white)
                 .lineLimit(1...8)
                 .focused($draftFocused)
@@ -210,7 +216,7 @@ struct TerminalPane: View {
                 .accessibilityIdentifier("terminal.compose")
             Button { sendDraft() } label: {
                 Group {
-                    if uploading { ProgressView().tint(.white) }
+                    if box.uploading { ProgressView().tint(.white) }
                     else { F7("arrow_up", size: canSend ? 20 : 28).foregroundStyle(canSend ? Color.black : Color.white.opacity(0.35)) }
                 }
                     .frame(width: 36, height: 36)
@@ -230,34 +236,17 @@ struct TerminalPane: View {
         .animation(.easeOut(duration: 0.22), value: draftFocused)
     }
 
-    /// What is written goes in as one paste and Enter.
+    /// What is written goes in as one paste and Enter (TerminalDraft.send: with attachments,
+    /// only when every one went up and the line is still up).
     private func sendDraft() {
         guard canSend else { return }
-        // With attachments: up first, their paths in after the words, then Enter. A send that
-        // could not go keeps the words and the files.
-        if !attached.isEmpty, case .agent(let id) = files {
-            let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-            let sent = attached
-            // Taken out first, so what is typed or dropped meanwhile stays for the next one; put
-            // back in front of it when this did not go.
-            draft = ""
-            uploading = true
-            Task {
-                defer { uploading = false }
-                let r = await sender.toAgent(app, id, sent.compactMap { attachedURLs[$0.id] })
-                guard !r.text.isEmpty, connected else {
-                    if !r.ids.isEmpty { sender.forget(app, id, r.ids, say: !r.text.isEmpty || sender.problem == nil) }
-                    draft = [words, draft].filter { !$0.isEmpty }.joined(separator: " ")
-                    return
-                }
-                screen.paste((words.isEmpty ? "" : words + " ") + r.text, enter: true)
-                for d in sent { detach(d) }
-            }
-            return
+        let agent: String? = { if case .agent(let id) = files { return id } else { return nil } }()
+        let plain = agent == nil || box.files.isEmpty
+        Task {
+            await box.send(app, sender, agent: agent, line: { socket.ready ? socket.line : nil },
+                           deliver: { t, l in await TerminalInput.deliver(t, enter: true, screen: screen, socket: socket, on: l) })
+            if plain { draftFocused = true }
         }
-        screen.paste(draft, enter: true)
-        draft = ""
-        draftFocused = true
     }
 
     // MARK: the keys

@@ -127,6 +127,14 @@
     reset() { term.reset(); },
     // Enter goes after the paste through the same way out, so it cannot arrive first.
     paste(text, enter) { term.paste(text); if (enter) post({ type: 'input', data: '\r' }); },
+    // The bytes term.paste would send for this text (line breaks as Enter, bracketed when the
+    // program asked for that), handed back so the app sends them on the line it checked.
+    pasteData(text) {
+      // As a paste would: the view goes to the bottom, a selection goes.
+      term.scrollToBottom(); term.clearSelection();
+      const d = String(text).replace(/\r?\n/g, '\r');
+      return term.modes && term.modes.bracketedPasteMode ? '\x1b[200~' + d + '\x1b[201~' : d;
+    },
     focus() { term.focus(); },
     blur() { const f = field(); if (f) f.blur(); },
     refresh() { term.refresh(0, term.rows - 1); },

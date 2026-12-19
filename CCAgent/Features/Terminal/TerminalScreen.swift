@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import UniformTypeIdentifiers
 import ObjectiveC
 
 /// The terminal's screen: xterm.js (the PWA's own, bundled: Resources/Terminal) in a web view
@@ -22,6 +23,8 @@ final class TerminalScreen: NSObject, WKScriptMessageHandler {
     @ObservationIgnored private var theme: JSONValue?
     @ObservationIgnored private var claude = false
     @ObservationIgnored let webView: WKWebView
+    /// Files dragged onto the terminal: taken on the web view itself, the page's own drop gone.
+    @ObservationIgnored let drops = TerminalDropTarget()
 
     init(claude: Bool) {
         TerminalKeyboard.allowFocusFromApp()
@@ -44,6 +47,7 @@ final class TerminalScreen: NSObject, WKScriptMessageHandler {
             wv.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
         }
         TerminalKeyboard.hideAccessoryBar(in: wv)
+        wv.addInteraction(UIDropInteraction(delegate: drops))
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -82,6 +86,11 @@ final class TerminalScreen: NSObject, WKScriptMessageHandler {
     }
     func reset() { queued = []; if ready { call("cc.reset()", [:]) } }
     func paste(_ text: String, enter: Bool = false) { call("cc.paste(t, e)", ["t": text, "e": enter]) }
+    /// What a paste of `text` sends, as the page makes it; nil when the page cannot say.
+    func pasteData(_ text: String) async -> String? {
+        guard ready else { return nil }
+        return try? await webView.callAsyncJavaScript("return cc.pasteData(t)", arguments: ["t": text], in: nil, contentWorld: .page) as? String
+    }
     func focus() { call("cc.focus()", [:]) }
     func blur() { call("cc.blur()", [:]) }
     func refresh() { call("cc.refresh()", [:]) }
@@ -109,6 +118,24 @@ final class TerminalScreen: NSObject, WKScriptMessageHandler {
         func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
             MainActor.assumeIsolated { target?.userContentController(c, didReceive: message) }
         }
+    }
+}
+
+/// The terminal's drop target, on the web view: how many files are over it, and the files let go
+/// of (as item providers, read by the one who takes them). Takes nothing while `take` is nil.
+final class TerminalDropTarget: NSObject, UIDropInteractionDelegate {
+    var count: (Int?) -> Void = { _ in }
+    var take: (([NSItemProvider]) -> Void)?
+    func dropInteraction(_ i: UIDropInteraction, canHandle s: UIDropSession) -> Bool {
+        take != nil && s.hasItemsConforming(toTypeIdentifiers: [UTType.item.identifier])
+    }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidEnter s: UIDropSession) { count(s.items.count) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidUpdate s: UIDropSession) -> UIDropProposal { UIDropProposal(operation: .copy) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidExit s: UIDropSession) { count(nil) }
+    func dropInteraction(_ i: UIDropInteraction, sessionDidEnd s: UIDropSession) { count(nil) }
+    func dropInteraction(_ i: UIDropInteraction, performDrop s: UIDropSession) {
+        count(nil)
+        take?(s.items.map(\.itemProvider))
     }
 }
 
@@ -154,7 +181,10 @@ enum TerminalKeyboard {
         method_setImplementation(method, imp_implementationWithBlock(block))
     }
 
-    /// The web view's content view swapped for a subclass with no input accessory view.
+    /// The web view's content view swapped for a subclass with no input accessory view, and no
+    /// paste-by-drop: a file dropped on the terminal is the app's (its drop target around the page
+    /// takes it). Without its own drop interaction the view, still saying it takes pastes, had
+    /// UIKit hand the drop to pasteItemProviders:, which it does not have, and the app stopped.
     @MainActor static func hideAccessoryBar(in wv: WKWebView) {
         guard let content = wv.scrollView.subviews.first(where: { String(describing: type(of: $0)).hasPrefix("WKContent") }) else { return }
         let base: AnyClass = type(of: content)
@@ -165,6 +195,15 @@ enum TerminalKeyboard {
             let sel = #selector(getter: UIResponder.inputAccessoryView)
             if let m = class_getInstanceMethod(UIView.self, sel) {
                 class_addMethod(made, sel, imp_implementationWithBlock(block), method_getTypeEncoding(m))
+            }
+            let config = #selector(getter: UIResponder.pasteConfiguration)
+            if let m = class_getInstanceMethod(UIResponder.self, config) {
+                class_addMethod(made, config, imp_implementationWithBlock(block), method_getTypeEncoding(m))
+            }
+            let none: @convention(block) (AnyObject, AnyObject) -> Void = { _, _ in }
+            let paste = #selector(UIResponder.paste(itemProviders:))
+            if let m = class_getInstanceMethod(UIResponder.self, paste) {
+                class_addMethod(made, paste, imp_implementationWithBlock(none), method_getTypeEncoding(m))
             }
             objc_registerClassPair(made)
             cls = made

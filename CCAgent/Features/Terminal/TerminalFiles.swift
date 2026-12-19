@@ -40,59 +40,200 @@ enum TerminalPaths {
     }
 }
 
+/// The terminal's compose box: its words and files until they are sent, all of them with
+/// Enter, or kept for another try.
+@MainActor @Observable
+final class TerminalDraft {
+    var text = ""
+    private(set) var files: [DraftFile] = []
+    @ObservationIgnored private(set) var urls: [UUID: URL] = [:]
+    private(set) var uploading = false
+
+    func attach(_ picked: [URL]) {
+        for u in picked {
+            let d = DraftFile(name: u.lastPathComponent)
+            d.size = (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? nil
+            if UTType(filenameExtension: u.pathExtension)?.conforms(to: .image) == true {
+                d.thumb = UIImage(contentsOfFile: u.path)?.preparingThumbnail(of: CGSize(width: 96, height: 96))
+            }
+            urls[d.id] = u
+            files.append(d)
+        }
+    }
+    func detach(_ d: DraftFile) {
+        files.removeAll { $0.id == d.id }
+        if let u = urls.removeValue(forKey: d.id) { TempCopy.remove([u]) }
+    }
+    /// The pane gone: the copies kept for the files go.
+    func dropCopies() { TempCopy.remove(Array(urls.values)) }
+
+    /// What is written goes in as one paste and Enter, on the line that was up when Send was
+    /// pressed (`line`), and only there (`deliver`). With files for an agent (`agent`): up first
+    /// on the server the send began on, their paths after the words, typed only when every one
+    /// has its path. The words leave the box as the send begins (a second Send meanwhile finds
+    /// nothing, and what is typed meanwhile stays); when nothing went in they come back in front
+    /// of what was typed since, the files stay, and copies that went up are taken back on that
+    /// same server. When the line went while they were going in, it is said, and nothing is sent
+    /// again by itself. Without an agent the files stay and the words go.
+    func send(_ app: AppState, _ sender: TerminalFileSender, agent: String?, line: () -> Int?, deliver: (String, Int) async -> TerminalDelivery) async {
+        guard !uploading, let at = line() else { return }
+        let raw = text, words = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = agent, !files.isEmpty else {
+            guard !words.isEmpty else { return }
+            text = ""
+            uploading = true
+            defer { uploading = false }
+            switch await deliver(raw, at) {
+            case .sent: break
+            case .notSent: putBack(raw)
+            case .unsure: putBack(raw); sender.problem = Self.unsure
+            }
+            return
+        }
+        let sent = files
+        let picked = sent.compactMap { urls[$0.id] }
+        guard sent.count <= TerminalPaths.max else { sender.problem = L.t("最多 10 個附件", "Up to 10 attachments"); return }
+        guard picked.count == sent.count else { sender.problem = L.t("無法放到終端機", "Could not put it in the terminal"); return }
+        text = ""
+        uploading = true
+        defer { uploading = false }
+        let r = await sender.toAgent(app, id, picked)
+        guard r.whole, !r.text.isEmpty, line() == at else {
+            if !r.ids.isEmpty { sender.forget(r.client, id, r.ids, say: sender.problem == nil) }
+            putBack(words)
+            return
+        }
+        switch await deliver((words.isEmpty ? "" : words + " ") + r.text, at) {
+        case .sent:
+            for d in sent { detach(d) }
+        case .notSent:
+            sender.forget(r.client, id, r.ids)
+            putBack(words)
+        case .unsure:
+            // The paths may be in: the files they name stay on the server, the box keeps the words.
+            for d in sent { detach(d) }
+            putBack(words)
+            sender.problem = Self.unsure
+        }
+    }
+    private func putBack(_ words: String) { text = [words, text].filter { !$0.isEmpty }.joined(separator: " ") }
+    static let unsure = L.t("終端機在送出時斷線，可能沒有送到，請看終端機畫面確認", "The terminal went offline while sending; it may not have arrived. Check the terminal.")
+}
+
+/// Where files dropped on a terminal go, fixed when they are dropped: the line up then (nil when
+/// none was) and whether the box was open (their paths go in it then). Files that arrive later
+/// still go there: to a line opened since, nothing is typed.
+struct TerminalLanding: Equatable {
+    let line: Int?
+    let intoBox: Bool
+    @MainActor init(socket: TerminalSocket, composing: Bool) {
+        line = socket.ready ? socket.line : nil
+        intoBox = composing
+    }
+}
+
+/// Text typed into a terminal from the app's own box: made as the page would paste it, then sent
+/// on the line asked for, with Enter after it, through the same line.
+@MainActor
+enum TerminalInput {
+    static func deliver(_ text: String, enter: Bool, screen: TerminalScreen, socket: TerminalSocket, on line: Int) async -> TerminalDelivery {
+        guard socket.ready, socket.line == line, let d = await screen.pasteData(text) else { return .notSent }
+        return await socket.deliver(enter ? [d, "\r"] : [d], on: line)
+    }
+
+    /// Paths of dropped files: put in the box while one is being written (`insert`, given when
+    /// the box is open); else typed, without Enter, on the line that was up when they were
+    /// dropped (`line`, nil when none was), and only there.
+    static func drop(_ text: String, insert: ((String) -> Void)?, screen: TerminalScreen, socket: TerminalSocket, on line: Int?) async -> TerminalDelivery {
+        if let insert { insert(text); return .sent }
+        guard let line else { return .notSent }
+        return await deliver(text, enter: false, screen: screen, socket: socket, on: line)
+    }
+}
+
 /// Sends files up for one terminal. What went wrong is `problem`.
 @MainActor @Observable
 final class TerminalFileSender {
     var problem: String?
     var sending = ""
-    var confirm: ConfirmRequest?
+    /// The overwrite question: gone without an answer (its button runs before the alert clears
+    /// this), it is No, so the drop waiting on it ends.
+    var confirm: ConfirmRequest? { didSet { if confirm == nil, oldValue != nil { answer(false) } } }
     private struct Path: Decodable { let path: String }
 
-    /// The paths of the files that went up, and their ids.
-    func toAgent(_ app: AppState, _ id: String, _ urls: [URL]) async -> (text: String, ids: [String]) {
-        var urls = urls
-        if urls.count > TerminalPaths.max { problem = L.t("最多 10 個附件", "Up to 10 attachments"); urls = Array(urls.prefix(TerminalPaths.max)) }
-        var paths: [String] = [], ids: [String] = []
-        let now = Date(), up = Uploader(client: app.client, base: "conversations/\(id)/uploads")
+    /// The paths of the files that went up, and their ids; `whole` only when every file given
+    /// went up and has its path in the text (a send with Enter goes only then). Every request,
+    /// the clean-up after included, goes to the server it began on (`client`): another one
+    /// chosen meanwhile, and nothing more goes up and it is not whole.
+    /// `used`: the ids whose paths are in `text` (the others went up and are in no path).
+    func toAgent(_ app: AppState, _ id: String, _ urls: [URL]) async -> (text: String, ids: [String], whole: Bool, client: APIClient, used: [String]) {
+        var urls = urls, whole = true
+        if urls.count > TerminalPaths.max { problem = L.t("最多 10 個附件", "Up to 10 attachments"); urls = Array(urls.prefix(TerminalPaths.max)); whole = false }
+        var paths: [String] = [], ids: [String] = [], used: [String] = []
+        let c = app.client
+        let now = Date(), up = Uploader(client: c, base: "conversations/\(id)/uploads")
         for (i, u) in urls.enumerated() {
+            guard c === app.client else { whole = false; break }
             do {
                 let f = try await up.upload(file: u, name: TerminalPaths.pastedName(u.lastPathComponent, i, now))
                 ids.append(f.id)
-                let r: Path = try await app.client.call("POST", "conversations/\(id)/attachments/\(f.id)/terminal-path", json: [:])
+                let r: Path = try await c.call("POST", "conversations/\(id)/attachments/\(f.id)/terminal-path", json: [:])
                 paths.append(r.path)
-            } catch { problem = L.t("無法放到終端機", "Could not put it in the terminal") + ": " + message(error) }
+                if !TerminalPaths.typed([r.path]).isEmpty { used.append(f.id) }
+            } catch { whole = false; problem = L.t("無法放到終端機", "Could not put it in the terminal") + ": " + message(error) }
         }
-        return (TerminalPaths.typed(paths), ids)
+        if c !== app.client { whole = false }
+        // A path the prompt could not take (not absolute, a control character) is left out of the text.
+        if paths.contains(where: { TerminalPaths.typed([$0]).isEmpty }) {
+            whole = false
+            if problem == nil { problem = L.t("無法放到終端機", "Could not put it in the terminal") }
+        }
+        return (TerminalPaths.typed(paths), ids, whole, c, used)
     }
 
-    /// Not typed in after all: the files go again rather than stay.
+    /// Files dropped or pasted on an agent's terminal: up, then their paths typed (`type`, which
+    /// says how that went), only on the server they went up to. Every copy not named in what was
+    /// typed is taken back on that server: all of them when nothing was typed; when it is not
+    /// known whether the paths went in, the ones they name stay and it is said.
+    func give(_ app: AppState, _ id: String, _ urls: [URL], type: (String) async -> TerminalDelivery) async {
+        let r = await toAgent(app, id, urls)
+        let went: TerminalDelivery = !r.text.isEmpty && r.client === app.client ? await type(r.text) : .notSent
+        let unused = went == .notSent ? r.ids : r.ids.filter { !r.used.contains($0) }
+        if went == .unsure { problem = TerminalDraft.unsure }
+        if !unused.isEmpty { forget(r.client, id, unused, say: problem == nil) }
+    }
+
+    /// Not typed in after all: the files go again rather than stay, on the server they went up
+    /// to (`client`, as toAgent gave it), never on one chosen since.
     /// `say` false: the upload's own problem is the one to tell.
-    func forget(_ app: AppState, _ id: String, _ ids: [String], say: Bool = true) {
+    func forget(_ client: APIClient, _ id: String, _ ids: [String], say: Bool = true) {
         if say { problem = L.t("終端機尚未連線，路徑沒有打進去", "The terminal is not connected; the path was not typed") }
-        for f in ids { Task { _ = try? await app.client.call("DELETE", "conversations/\(id)/attachments/\(f)") as JSONValue } }
+        for f in ids { Task { _ = try? await client.call("DELETE", "conversations/\(id)/attachments/\(f)") as JSONValue } }
     }
 
     /// To the folder the machine's terminal is in.
     func toHost(_ app: AppState, _ id: String, cwd: String?, _ urls: [URL]) async -> String {
         defer { sending = "" }
-        let host = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+        // One path segment, encoded once: the client's URL builder encodes what is left (a "%"
+        // put in here would go as "%25", and "c-…" would reach the server as "c%2D…").
+        let host = id.urlPath, c = app.client
         var paths: [String] = []
         do {
             let dir: String
             let at = (cwd ?? "").isEmpty ? "~" : cwd!
-            if let r: Path = try? await app.client.get("hosts/\(host)/files", query: ["path": at]) { dir = r.path }
-            else { dir = try await app.client.get("hosts/\(host)/files", query: ["path": ""], as: Path.self).path }
+            if let r: Path = try? await c.get("hosts/\(host)/files", query: ["path": at]) { dir = r.path }
+            else { dir = try await c.get("hosts/\(host)/files", query: ["path": ""], as: Path.self).path }
             let word = L.t("上傳中", "Uploading")
             for u in urls {
                 let name = u.lastPathComponent
                 sending = "\(word) \(name) → \(dir)"
-                let a = try await Uploader(client: app.client, base: "host-uploads").upload(file: u, name: name) { f in
+                let a = try await Uploader(client: c, base: "host-uploads").upload(file: u, name: name) { f in
                     Task { @MainActor in if !self.sending.isEmpty { self.sending = "\(word) \(Int((f * 100).rounded()))% → \(dir)" } }
                 }
                 var overwrite = false
                 var reply: JSONValue?
                 while reply == nil {
-                    do { reply = try await app.client.call("POST", "hosts/\(host)/receive", json: ["attachmentId": a.id, "toDir": dir, "overwrite": overwrite], as: JSONValue.self) }
+                    do { reply = try await c.call("POST", "hosts/\(host)/receive", json: ["attachmentId": a.id, "toDir": dir, "overwrite": overwrite], as: JSONValue.self) }
                     catch {
                         guard (error as? APIError)?.status == 409, !overwrite else { throw error }
                         guard await askOverwrite(message(error)) else { break }
@@ -100,16 +241,17 @@ final class TerminalFileSender {
                     }
                 }
                 guard let r = reply else { continue }
-                if r["local"]?.bool != true, let job = r["id"]?.string { try await wait(app, job, word) }
+                if r["local"]?.bool != true, let job = r["id"]?.string { try await wait(c, job, word) }
                 paths.append((dir.hasSuffix("/") ? dir : dir + "/") + (r["name"]?.string ?? name))
             }
         } catch { problem = message(error) }
-        return TerminalPaths.typed(paths)
+        // Another server meanwhile: its paths are not typed into this terminal.
+        return c === app.client ? TerminalPaths.typed(paths) : ""
     }
 
-    private func wait(_ app: AppState, _ job: String, _ word: String) async throws {
+    private func wait(_ c: APIClient, _ job: String, _ word: String) async throws {
         for _ in 0..<1800 {
-            let r = try await app.client.get("host-transfers", as: JSONValue.self)
+            let r = try await c.get("host-transfers", as: JSONValue.self)
             let t = r["transfers"]?.array?.first { $0["id"]?.string == job }
             if t?["state"]?.string == "done" { return }
             if t?["state"]?.string != "running" {
@@ -129,11 +271,22 @@ final class TerminalFileSender {
         if gone { return false }
         return await withCheckedContinuation { c in
             waiting = c
-            confirm = ConfirmRequest(title: L.t("覆蓋檔案", "Replace files"), text: text + L.t("。要蓋過去嗎？", ". Replace it?"), action: L.t("好", "OK"),
-                                     ok: { [weak self] in self?.answer(true) }, cancel: { [weak self] in self?.answer(false) })
+            let r = ConfirmRequest(title: L.t("覆蓋檔案", "Replace files"), text: text + L.t("。要蓋過去嗎？", ". Replace it?"), action: L.t("好", "OK"))
+            let id = r.id
+            var q = r
+            // Each button answers its own question only: a late call of an old one finds it gone.
+            q.ok = { [weak self] in self?.answer(true, for: id) }
+            q.cancel = { [weak self] in self?.answer(false, for: id) }
+            asking = id
+            confirm = q
         }
     }
-    private func answer(_ yes: Bool) { waiting?.resume(returning: yes); waiting = nil }
+    @ObservationIgnored private var asking: UUID?
+    private func answer(_ yes: Bool, for id: UUID? = nil) {
+        if let id, id != asking { return }
+        asking = nil
+        waiting?.resume(returning: yes); waiting = nil
+    }
     /// The terminal is left: a question still open is No.
     func leave() { gone = true; confirm = nil; answer(false) }
     func back() { gone = false }
