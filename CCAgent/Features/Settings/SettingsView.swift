@@ -58,10 +58,8 @@ struct SettingsView: View {
 
     /// The line under the page, like the web's "CC Agent © 2026 · <build>": the app's own version
     /// first, then the server's on a line of its own so the two are not mistaken for each other.
-    static let edition: String? = nil
     static func footer(app: String, build: String, server: String?) -> String {
-        var top = "CC Agent © 2026 · v" + app + (build.isEmpty ? "" : " (" + build + ")")
-        if let e = edition { top += " · " + e }
+        let top = "CC Agent © 2026 · v" + app + (build.isEmpty ? "" : " (" + build + ")")
         guard let s = server, !s.isEmpty else { return top }
         return top + "\n" + L.t("伺服器 ", "Server ") + s
     }
