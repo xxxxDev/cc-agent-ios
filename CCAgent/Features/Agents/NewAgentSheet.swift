@@ -6,7 +6,7 @@ struct ProfileDraft: Equatable {
     var title = ""
     var description = ""
     var memory = ""
-    var model = "claude-opus-5-5"
+    var model = ClaudeModels.builtIn.newest("opus")
     var effort = "medium"
     var full = false
     var scope = UserAgentAccessDraft(.object([:]))
@@ -64,6 +64,8 @@ struct ProfileFieldsForm: View {
     @Environment(AppState.self) private var app
     @Binding var draft: ProfileDraft
     var admin: Bool
+    /// preferences.claudeModels.
+    var claude = ClaudeModels.builtIn
     /// This computer's MCP servers.
     var mcp: [JSONValue] = []
     /// False on a server that runs agents with full access only (Windows).
@@ -96,7 +98,7 @@ struct ProfileFieldsForm: View {
                 TextArea(text: limited(\.memory, 20000), placeholder: L.t("針對這個 agent，你想要讓他長久記憶的內容（選填）", "What would you like this agent to remember long-term? (optional)"), maxRows: 10)
             }
         }
-        let models = ModelNames.models(admin: admin, current: draft.model)
+        let models = claude.list(admin: admin, current: draft.model)
         let efforts = ModelNames.efforts(admin: admin, current: draft.effort)
         HStack(spacing: 10) {
             SelectCard(label: L.t("模型", "Model"), value: ModelNames.label(draft.model)) { at in
@@ -228,7 +230,7 @@ struct NewAgentSheet: View {
     }
 
     @ViewBuilder private var regularForm: some View {
-        ProfileFieldsForm(draft: $draft, admin: isAdmin, mcp: mcp, scopedAgents: scopedAgents)
+        ProfileFieldsForm(draft: $draft, admin: isAdmin, claude: ClaudeModels(prefs), mcp: mcp, scopedAgents: scopedAgents)
         if isAdmin {
             FormCard {
                 ListInput(label: L.t("接續既有 session", "Resume an existing session")) {
@@ -291,12 +293,14 @@ struct NewAgentSheet: View {
 
     private func loadDefaults() async {
         guard isAdmin else {
-            draft.model = "claude-sonnet-5-5"; draft.effort = "high"; draft.full = false
+            draft.model = ClaudeModels.builtIn.newest("sonnet"); draft.effort = "high"; draft.full = false
             opened = (typed, importText)
             return
         }
         if let p: JSONValue = try? await app.client.get("preferences") {
             prefs = p["preferences"] ?? p
+            // The newest Opus the server lists, unless another model was picked meanwhile.
+            if draft.model == ProfileDraft().model { draft.model = ClaudeModels(prefs).newest("opus") }
             // Arriving after the sheet opened it is not typed.
             let clean = !dirty
             // A server that runs agents with full access only (AgentOverlays.vue).

@@ -86,7 +86,7 @@ struct AgentProfileSheet: View {
                 let v = editor["subagents"]
                 SubagentSheet(title: (raw["title"]?.string ?? "") + " " + L.t("的子代理模型與 Effort", "subagent model and effort"),
                               text: L.t("只套用在這個 agent。選「跟隨管理設定」就照管理頁的設定。改了要等 agent 重新啟動才生效。", "For this agent only. Follow the Admin setting to use the admin page's. Applies when the agent next starts."),
-                              value: (v?.isNull == false ? v : nil) ?? raw["subagentDefault"] ?? .object([:]),
+                              value: (v?.isNull == false ? v : nil) ?? raw["subagentDefault"] ?? .object([:]), models: ClaudeModels(editor.prefs).admin,
                               follows: v?.isNull != false, okText: L.t("好", "OK")) { next in
                     editor["subagents"] = next.map(JSONValue.from) ?? .null
                 }
@@ -336,7 +336,7 @@ extension AgentProfileSheet {
     /// Model and Effort, one card each, half the width each (AgentProfileFields.vue model-effort).
     @ViewBuilder private var modelEffort: some View {
         let m = editor["model"]?.string ?? "", e = editor["effort"]?.string ?? ""
-        let models = ModelNames.models(admin: isAdmin, current: m)
+        let models = ClaudeModels(editor.prefs).list(admin: isAdmin, current: m)
         let efforts = ModelNames.efforts(admin: isAdmin, current: e)
         HStack(spacing: 10) {
             selectCard(L.t("模型", "Model"), ModelNames.label(m)) { at in
@@ -354,8 +354,9 @@ extension AgentProfileSheet {
     private func fitEngine() {
         guard isAdmin, editor.prefs != nil, !editor.draft.isEmpty else { return }
         let m = editor["model"]?.string ?? ""
-        let list = ModelNames.models(admin: true, current: m)
-        if !list.contains(m) { editor["model"] = .string(list.contains("claude-opus-5-5") ? "claude-opus-5-5" : list.first ?? m) }
+        let claude = ClaudeModels(editor.prefs)
+        let list = claude.list(admin: true, current: m)
+        if !list.contains(m) { editor["model"] = .string(list.contains(claude.newest("opus")) ? claude.newest("opus") : list.first ?? m) }
     }
 
     private func pickEngine(_ k: String, _ v: String) {

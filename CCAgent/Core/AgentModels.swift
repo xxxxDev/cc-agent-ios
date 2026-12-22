@@ -1,19 +1,13 @@
 import Foundation
 
-/// The model and effort choices (js/agent-models.js): an admin gets Fable and the CLI's full
-/// effort range, everyone else the production models and two efforts. Every agent starts with
+/// Model names and the effort choices (js/agent-models.js): an admin gets the CLI's full effort
+/// range, everyone else two efforts; the models offered are ClaudeModels. Every agent starts with
 /// native Claude Code; server/agentProfile.js enforces the same split.
 enum ModelNames {
-    static let labels: [String: String] = [
-        "claude-sonnet-5": "Sonnet 5", "claude-opus-5": "Opus 5", "claude-fable-5-1": "Fable 5.1", "claude-fable-5-2": "Fable 5.2",
-        "claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5",
-    ]
     static let efforts = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "X-High", "max": "Max"]
-    private static let memberModels = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-    static func models(admin: Bool) -> [String] { (admin ? ["claude-fable-5-2"] : []) + memberModels }
     static func effortList(admin: Bool) -> [String] { admin ? ["low", "medium", "high", "xhigh", "max"] : ["medium", "high"] }
     /// agent-models.js modelLabel.
-    static func label(_ m: String?) -> String { labels[m ?? ""] ?? (m ?? "") }
+    static func label(_ m: String?) -> String { ClaudeModels.label(m ?? "") ?? (m ?? "") }
     static func effortLabel(_ e: String?) -> String { efforts[e ?? ""] ?? (e ?? "") }
 
     /// agent-models.js withCurrent: a setting already on the agent stays listed even when the
@@ -21,9 +15,6 @@ enum ModelNames {
     private static func withCurrent(_ list: [String], _ current: String?) -> [String] {
         guard let c = current, !c.isEmpty, !list.contains(c) else { return list }
         return list + [c]
-    }
-    static func models(admin: Bool, current: String?) -> [String] {
-        withCurrent(models(admin: admin), (current ?? "").hasPrefix("claude-") ? current : nil)
     }
     static func efforts(admin: Bool, current: String?) -> [String] { withCurrent(effortList(admin: admin), current) }
 }

@@ -99,7 +99,7 @@ struct AdminView: View {
             .sheet(isPresented: $subagentSheet) {
                 SubagentSheet(title: L.t("子代理模型與 Effort", "Subagent model and effort"),
                               text: L.t("完整權限的 Claude agent 啟動的子代理用這裡的模型和 Effort；個別 agent 可以在 Agent Profile 另外設定。改了要等 agent 重新啟動才生效。", "Subagents of full-access Claude agents use this model and effort; an agent can set its own in Agent Profile. Applies when an agent next starts."),
-                              value: subagents) { next in
+                              value: subagents, models: ClaudeModels(app.adminPrefs).admin) { next in
                     let r = try await save(["subagents": next ?? [:]])
                     offerApply(L.t("子代理模型與 Effort", "Subagent model and effort"), r?["subagentPending"], "preferences/subagents-apply")
                 }
@@ -473,6 +473,8 @@ struct SubagentSheet: View {
     var title: String
     var text: String
     var value: JSONValue
+    /// The admin's Claude models (preferences.claudeModels).
+    var models: [String]
     /// One agent's (Agent Profile): whether it follows the admin page; nil on the admin page.
     var follows: Bool? = nil
     var okText: String = L.t("保存", "Save")
@@ -485,7 +487,6 @@ struct SubagentSheet: View {
     @State private var effort = ""
     @State private var error: String?
     @State private var busy = false
-    private let models = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
     private let efforts = ["low", "medium", "high", "xhigh", "max"]
 
     var body: some View {
