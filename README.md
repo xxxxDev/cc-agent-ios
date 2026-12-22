@@ -40,8 +40,8 @@ It is a client only. Your agents, their files and your account stay on the compu
 
 ## Requirements
 
-- A [CC Agent](https://github.com/xxxxDev/cc-agent) server. The app is checked against version 2026.12.16.
-- To build it yourself: a Mac with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen). The app is built with Xcode 27.2; older versions are untested.
+- A [CC Agent](https://github.com/xxxxDev/cc-agent) server. The app is checked against version 2026.12.20.
+- To build it yourself: a Mac with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen). The app is built with Xcode 27.3; older versions are untested.
 - An iPhone or iPad on iOS 18 or later, or an Apple silicon Mac.
 - An Apple ID to sign the app. A free one works; its apps stop opening after 7 days until you install again.
 - For a phone away from the Mac: your CC Agent reachable over HTTPS at a public name, set as `CC_AGENT_PUBLIC_ORIGIN` on the server.
