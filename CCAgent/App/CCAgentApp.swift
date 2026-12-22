@@ -46,7 +46,6 @@ struct RootView: View {
         case .signedIn:
             // On a Mac the bar's icon buttons came out as wide capsules; the PWA's are round.
             MainTabs()
-                .pushSheetRoot()
                 .buttonBorderShape(ProcessInfo.processInfo.isiOSAppOnMac ? .circle : .automatic)
                 .overlay(alignment: .top) { if app.connectionTrouble { ConnectionNote() } }
         }
