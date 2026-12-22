@@ -33,7 +33,7 @@ final class AppState {
     var phase: Phase = .checking
     var user: User? {
         // Another person (or nobody) signed in: nobody's half-written messages carry over (agent-chat.js drafts.clear()).
-        didSet { if oldValue?.id != user?.id { ComposerDrafts.shared.clear(); PendingSends.shared.byId = [:]; handOff = [:]; Recording.shared.clear(); dropAdmin(); adminShowing = adminPicked } }
+        didSet { if oldValue?.id != user?.id { ComposerDrafts.shared.clear(); GroupUnsent.shared.clear(); PendingSends.shared.byId = [:]; handOff = [:]; Recording.shared.clear(); dropAdmin(); adminShowing = adminPicked } }
     }
     var serverBuild: String?
     var liveConnected = false

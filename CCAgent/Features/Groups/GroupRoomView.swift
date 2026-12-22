@@ -47,6 +47,8 @@ struct GroupRoomView: View {
     private var isAdmin: Bool { app.user?.isAdmin == true }
     @State private var terminalFor: GroupMember?
     @State private var problem: ConfirmRequest?
+    /// The unsure send's dialog waiting for its answer: closed without one, it is Close.
+    @State private var unsure: Once?
 
     private func member(_ id: String?) -> GroupMember? { members.first { $0.id == id } }
     private func titleOf(_ id: String?, _ fallback: String?) -> String {
@@ -88,8 +90,11 @@ struct GroupRoomView: View {
         let lead = group?.lead
         var out: [MentionOption] = []
         if members.count > 1 { out.append(MentionOption(id: "all", title: "All", note: L.t("所有成員", "Everyone"), everyone: true)) }
+        // Two members of one name are told apart in the menu by the start of their ids.
+        let shared = { (t: String?) in members.filter { $0.title == t }.count > 1 }
         for m in members.sorted(by: { ($0.id == lead ? 0 : 1) < ($1.id == lead ? 0 : 1) }) {
-            out.append(MentionOption(id: m.id, title: m.title ?? "", avatar: m.avatar, note: m.id == lead ? L.t("主負責", "Lead") : L.t("成員", "Member")))
+            let note = (m.id == lead ? L.t("主負責", "Lead") : L.t("成員", "Member")) + (shared(m.title) ? " · " + String(m.id.prefix(6)) : "")
+            out.append(MentionOption(id: m.id, title: m.title ?? "", avatar: m.avatar, note: note))
         }
         for a in others where !members.contains(where: { $0.id == a.id }) {
             out.append(MentionOption(id: a.id, title: a.title ?? "", avatar: a.avatar, note: L.t("不在群組", "Not in the group"), disabled: true))
@@ -99,6 +104,7 @@ struct GroupRoomView: View {
 
     var body: some View {
         content.confirmDialog($problem)
+            .onChange(of: problem?.id) { _, now in if let u = unsure, u.dialog != now { u.resume(returning: .close); unsure = nil } }
     }
     private var content: some View {
         ScrollViewReader { proxy in
@@ -168,7 +174,7 @@ struct GroupRoomView: View {
                                  placeholder: L.t("輸入訊息，@ 點名成員…", "Message, @ to call on a member…"),
                                  attach: false, mentionOptions: mentionOptions,
                                  quoteOf: { quoteOf($0) },
-                                 onMemberCommand: isAdmin ? { member, command in await runCommand(member, command) } : nil,
+                                 onMemberCommand: isAdmin ? { member, command, text, picks in await runCommand(member, command, text: text, picks: picks) } : nil,
                                  onJump: { id in Task { await found(id) } })
                     }
                 }
@@ -241,7 +247,7 @@ struct GroupRoomView: View {
                 .buttonStyle(.plain).foregroundStyle(DP.text)
             }.ownFace()
         }
-        .task { watch(); await load() }
+        .task { watch(); await load(); await checkUnsent() }
         .task { if let r: ConversationsReply = try? await app.client.get("conversations") { others = r.conversations ?? [] } }
         .onAppear { shown = true; watch() }
         .onDisappear { shown = false; watch() }
@@ -409,20 +415,100 @@ struct GroupRoomView: View {
         scrollTarget = id
     }
 
-    private func send(_ text: String, reply: String?, mentions: [String]) async -> Bool {
-        var body: [String: Any] = ["text": text, "mentions": mentions, "requestId": "g-" + UUID().uuidString.lowercased()]
-        if let reply { body["replyTo"] = reply }
-        do {
-            let d: GroupDetail = try await app.client.call("POST", "groups/\(groupId)/messages", json: JSONBody(body))
-            apply(d); atBottom = true
-            return true
-        } catch { failed(error); return false }
+    /// GroupRoomPage.vue send: a message whose answer never came (no connection, a 5xx) may or may
+    /// not have been stored, so its request id is kept (GroupUnsent) and the reader chooses: close
+    /// (the same draft sent again is the retry), retry the same request now, or send a new
+    /// message. Nothing is sent by itself. True once it is known to be stored.
+    private func send(_ text: String, reply: String?, mentions picks: [MentionPick]) async -> Bool {
+        guard let owner = app.user?.id else { return false }
+        let gid = groupId, unsent = GroupUnsent.shared
+        let print = GroupUnsent.print(owner: owner, group: gid, text: text, picks: picks, quote: reply)
+        var key = unsent.find(owner: owner, group: gid, print: print)?.key ?? {
+            let k = GroupUnsent.newKey()
+            unsent.keep(.init(owner: owner, group: gid, print: print, key: k, until: Date().addingTimeInterval(GroupUnsent.keepFor)))
+            return k
+        }()
+        while true {
+            var body: [String: Any] = ["text": text, "mentions": picks.map(\.json), "requestId": key]
+            if let reply { body["replyTo"] = reply }
+            do {
+                let d: GroupDetail = try await app.client.call("POST", "groups/\(gid)/messages", json: JSONBody(body))
+                unsent.drop(key)
+                apply(d); atBottom = true
+                return true
+            } catch {
+                // Refused (4xx): not stored, so nothing to retry under this id.
+                if let e = error as? APIError, (400..<500).contains(e.status) { unsent.drop(key); failed(e); return false }
+                guard app.user?.id == owner else { return false }
+                switch await unknownSend(error) {
+                case .close: return false
+                case .retry:
+                    guard unsent.record(key) != nil else { expiredSend(); return false }
+                case .anew:
+                    guard unsent.record(key) != nil else { expiredSend(); return false }
+                    unsent.drop(key)
+                    key = GroupUnsent.newKey()
+                    unsent.keep(.init(owner: owner, group: gid, print: print, key: key, until: Date().addingTimeInterval(GroupUnsent.keepFor)))
+                }
+                guard app.user?.id == owner else { return false }
+            }
+        }
+    }
+    private enum UnsureChoice { case close, retry, anew }
+    /// Not known whether it was stored: the reader chooses.
+    private func unknownSend(_ e: Error) async -> UnsureChoice {
+        let reason = (e as? APIError)?.message ?? e.localizedDescription
+        return await withCheckedContinuation { (cont: CheckedContinuation<UnsureChoice, Never>) in
+            // Answered once: a choice, or Close when the dialog goes another way (another shown over it).
+            let once = Once(cont)
+            let go = once
+            unsure = once
+            problem = ConfirmRequest(title: L.t("傳送結果不明", "Not known whether it was sent"),
+                text: L.t("沒有收到伺服器的回應，這則訊息可能已經送出，也可能沒有。", "No answer came from the server: this message may or may not have been sent.") + " " + reason + " " +
+                    L.t("重試原請求：從第一次送出起 10 分鐘內有效，伺服器比對這個群最近 1000 則，已收到就不會再存一則。另送新訊息：用新的請求送出，如果第一次其實已送出，群裡會有兩則。",
+                        "Retry the same request: for 10 minutes from the first try, the server checks it against the group's newest 1000 messages and does not store it twice. Send as a new message: a new request; if the first did arrive, the group gets two."),
+                choices: [ConfirmChoice(label: L.t("關閉", "Close"), cancel: true) { go.resume(returning: .close) },
+                          ConfirmChoice(label: L.t("重試原請求", "Retry the same request")) { go.resume(returning: .retry) },
+                          ConfirmChoice(label: L.t("另送新訊息（可能重複）", "Send as a new message (may make two)")) { go.resume(returning: .anew) }])
+            once.dialog = problem?.id
+        }
+    }
+    /// The unsure dialog's answer, given once.
+    private final class Once {
+        private var cont: CheckedContinuation<UnsureChoice, Never>?
+        var dialog: UUID?
+        init(_ c: CheckedContinuation<UnsureChoice, Never>) { cont = c }
+        func resume(returning v: UnsureChoice) { cont?.resume(returning: v); cont = nil }
+    }
+    /// Past the record's ten minutes (or signed out meanwhile): neither choice can be made safely.
+    private func expiredSend() {
+        problem = ConfirmRequest(title: L.t("傳送結果不明", "Not known whether it was sent"),
+            text: L.t("這則訊息的保留時間（第一次送出起 10 分鐘）已過，無法確定是否已送出。草稿還在：請先看群裡有沒有這則，再決定要不要重新傳送。",
+                      "This message was first sent more than 10 minutes ago, so whether it was sent can no longer be checked. Your draft is kept: look in the group for it, then decide whether to send it again."))
+    }
+    /// Asked once, on opening the room: each message of this account and group the app is unsure of.
+    /// Stored: said, and dropped. Not found: not proof it never arrived, so said as not known and kept.
+    private func checkUnsent() async {
+        guard let owner = app.user?.id else { return }
+        let unsent = GroupUnsent.shared
+        for r in unsent.kept where r.owner == owner && r.group == groupId && !unsent.checked.contains(r.key) {
+            unsent.checked.insert(r.key)
+            guard let v: JSONValue = try? await app.client.get("groups/\(groupId)/requests/\(r.key)") else { unsent.checked.remove(r.key); continue }
+            guard app.user?.id == owner else { return }
+            let sent = v["sent"]?.bool == true
+            if sent { unsent.drop(r.key) }
+            problem = ConfirmRequest(title: L.t("傳送結果不明", "Not known whether it was sent"), text: sent
+                ? L.t("上一則沒有收到回應的訊息其實已經送出，不用再送一次。", "The last message whose answer was lost did reach the group: no need to send it again.")
+                : L.t("上一則沒有收到回應的訊息目前查不到，但無法確定沒有送出。從第一次送出起 10 分鐘內，再按一次傳送同樣內容會重試原請求，伺服器會比對這個群最近 1000 則，已收到的不會再存一則；要另送一則新的，請在失敗提示選「另送新訊息」。",
+                      "The last message whose answer was lost cannot be found now, but that does not prove it was not sent. For 10 minutes from the first try, sending the same message again retries the same request, which the server checks against the group's newest 1000 messages and does not store twice; to send a new one, choose \"Send as a new message\" when the send fails."))
+        }
     }
 
     /// A terminal command for one member runs in its terminal, which then opens (commandInGroup).
-    private func runCommand(_ memberId: String, _ command: String) async -> Bool {
+    /// The message it was written in goes with it, with its picks, which the server checks it against.
+    private func runCommand(_ memberId: String, _ command: String, text: String, picks: [MentionPick]) async -> Bool {
         do {
-            let d: GroupDetail = try await app.client.call("POST", "groups/\(groupId)/command", json: JSONBody(["agentId": memberId, "command": command]))
+            let d: GroupDetail = try await app.client.call("POST", "groups/\(groupId)/command", json: JSONBody(["agentId": memberId, "command": command, "text": text, "mentions": picks.map(\.json)]))
             apply(d)
             terminalFor = members.first { $0.id == memberId }
             return true

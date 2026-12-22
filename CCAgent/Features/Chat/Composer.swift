@@ -24,7 +24,7 @@ final class DraftFile: Identifiable {
 /// in memory while the app runs; emptied on sign-out or when another person signs in.
 @MainActor final class ComposerDrafts {
     static let shared = ComposerDrafts()
-    struct Saved { var text: String; var drafts: [DraftFile]; var reply: Message?; var picked: [MentionOption] }
+    struct Saved { var text: String; var drafts: [DraftFile]; var reply: Message?; var picked: [MentionPick] }
     private var byKey: [String: Saved] = [:]
     func take(_ key: String) -> Saved? { byKey.removeValue(forKey: key) }
     func keep(_ key: String, _ s: Saved) {
@@ -43,8 +43,9 @@ struct Composer: View {
     /// Where uploads go: an agent's "conversations/<id>/uploads".
     var uploadBase: String? = nil
     /// Send override (group rooms); nil sends to the agent.
-    /// True once sent: a failed one leaves the text in the box.
-    var onSend: ((String, [UploadedFile], String?, [String]) async -> Bool)? = nil
+    /// True once sent: a failed one leaves the text in the box. The picks come with their places
+    /// in the text as sent (trimmed).
+    var onSend: ((String, [UploadedFile], String?, [MentionPick]) async -> Bool)? = nil
     /// The box's grey words; the chat's own when nil.
     var placeholder: String? = nil
     /// The + for files (a group room has none: GroupRoomPage.vue leaves inner-start empty).
@@ -57,8 +58,9 @@ struct Composer: View {
     /// becomes a draft, as one picked with + would.
     var dropped: Binding<[URL]> = .constant([])
     /// A group room: "@member /…" offers that member's own commands and skills, and a
-    /// terminal one runs here (the member's id, the command) instead of being sent.
-    var onMemberCommand: ((String, String) async -> Bool)? = nil
+    /// terminal one runs here (the member's id, the command, and the message it was written in
+    /// with its picks, which the server checks it against) instead of being sent.
+    var onMemberCommand: ((String, String, String, [MentionPick]) async -> Bool)? = nil
     /// A terminal command ran here: whether it opened a card in the chat instead (/login).
     var onCommandRan: ((Bool) -> Void)? = nil
     @State private var sending = false
@@ -80,7 +82,10 @@ struct Composer: View {
     @State private var moveTo: Int?
     /// The draft Escape closed the menu on (mentionMenu.js and slashMenu.js dismissed).
     @State private var dismissed: String?
-    @State private var picked: [MentionOption] = []
+    /// The names picked from the menu, each tied to the place of its "@" (mentionMenu.js picked).
+    @State private var picked: [MentionPick] = []
+    /// The text last set from here with its picks already placed (a pick put in, a name taken out).
+    @State private var placed: String?
     /// A group member's commands, read when "@member /" is typed.
     @State private var memberModels: [String: ConversationModel] = [:]
     @State private var menuActive = 0
@@ -97,9 +102,14 @@ struct Composer: View {
         !sending && !uploading && ready &&
         (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !drafts.isEmpty)
     }
-    /// In a group, "@member /…": the member and the "@member " in front (longest name first).
+    /// In a group, "@member /…": the member and the "@member " in front, read as the server reads
+    /// it (MentionPicks.commandMember); in an agent's chat, the longest name first.
     private var slashTarget: (id: String, prefix: String)? {
         guard !mentionOptions.isEmpty, text.hasPrefix("@") else { return nil }
+        if onSend != nil {
+            let members = mentionOptions.filter { !$0.everyone && !$0.disabled }.map { (id: $0.id, title: $0.title) }
+            return MentionPicks.commandMember(text, picks: picked, members: members)
+        }
         for o in mentionOptions.filter({ !$0.everyone && !$0.disabled }).sorted(by: { $0.title.count > $1.title.count }) {
             let prefix = "@" + o.title + " "
             if text.hasPrefix(prefix), text.dropFirst(prefix.count).hasPrefix("/") { return (o.id, prefix) }
@@ -147,8 +157,8 @@ struct Composer: View {
         guard !mentionOptions.isEmpty, let r = before.range(of: "(?:^|\\s)@([^\\s@]*)\\z", options: .regularExpression) else { return nil }
         return String(before[r]).trimmingCharacters(in: .whitespacesAndNewlines).dropFirst().lowercased()
     }
-    /// The picked names still in the text: blue in the box, and named to the server.
-    private var current: [MentionOption] { picked.filter { text.contains("@" + $0.title) } }
+    /// The picked names still in their places: blue in the box, and named to the server.
+    private var current: [MentionPick] { picked.filter { MentionPicks.holds(text, $0) } }
     private var highlights: [String] { current.map { "@" + $0.title } + (onSend != nil ? ["@All"] : []) }
     private var mentionMatches: [MentionOption] {
         guard let q = mentionQuery, dismissed != text else { return [] }
@@ -207,10 +217,16 @@ struct Composer: View {
             .replacingOccurrences(of: "^[^\\s@]*", with: "", options: .regularExpression)
         let spaced = after.first.map { " \t\u{a0}".contains($0) } ?? false
         let named = head.replacingCharacters(in: r, with: "@" + o.title + (spaced ? "" : " "))
+        // Picks before it stay, those after it move; this one is tied to where its name now is.
+        // Everyone (a group's All) is kept as "all": the server tells it from a member named All.
+        let at = (String(head[..<r.lowerBound]) as NSString).length
+        let gone = (text as NSString).length - (after as NSString).length - at
+        let next = MentionPicks.moved(picked, at: at, gone: gone, put: (named as NSString).length - at) + [MentionPick(id: o.everyone ? "all" : o.id, title: o.title, at: at)]
         moveTo = (named as NSString).length + (spaced ? 1 : 0)
         caret = moveTo
+        placed = named + after
         text = named + after
-        if !o.everyone, !picked.contains(where: { $0.id == o.id }) { picked.append(o) }
+        picked = next
         dismissed = nil
     }
 
@@ -258,7 +274,12 @@ struct Composer: View {
                                   placeholder: placeholder ?? L.t("輸入訊息…", "Type a message…"),
                                   menuOpen: !mentionMatches.isEmpty || !slashMatches.isEmpty, takesEscape: replyTo != nil || onEscape != nil, onPaste: attach ? { pasteFiles() } : nil, onKey: key)
                         .padding(.horizontal, -ComposerField.side)
-                        .onChange(of: text) { _, t in if t.isEmpty { picked = [] } }
+                        .onChange(of: text) { was, t in
+                            if t.isEmpty { picked = []; placed = nil; return }
+                            if placed == t { placed = nil; return }
+                            let keep = MentionPicks.remap(picked, was: was, now: t, caret: caret).filter { MentionPicks.holds(t, $0) }
+                            if keep != picked { picked = keep }
+                        }
                         .onChange(of: (mentionMatches.map(\.id) + slashMatches.map(\.id)).joined(separator: "|")) { _, _ in menuActive = 0 }
                 }
                 Button { Task { await send() } } label: {
@@ -474,6 +495,7 @@ struct Composer: View {
         guard !t.isEmpty || !files.isEmpty else { return nil }
         let reply = replyTo?.id
         let named = current.map(\.id)
+        let picks = MentionPicks.forSend(current, draft: text)
         let typed = text
         func clear() {
             if text == typed { text = ""; picked = [] }
@@ -485,13 +507,13 @@ struct Composer: View {
                 // Checked against a fresh list first (resolveTerminal awaits it).
                 await loadSlash()
                 if memberModels[target.id]?.commands.terminal(cmd) != nil {
-                    if await run(target.id, cmd), text == typed { text = ""; picked = [] }
+                    if await run(target.id, cmd, t, picks), text == typed { text = ""; picked = [] }
                     return nil
                 }
             }
         }
         if let onSend {
-            if await onSend(t, files, reply, named) { clear() }
+            if await onSend(t, files, reply, picks) { clear() }
             return nil
         }
         if app.user?.isAdmin == true, files.isEmpty, model.agent?.mode == "claude", SlashCommands.looksLike(t) {
