@@ -155,7 +155,7 @@ struct LoginView: View {
     private func useAddress() {
         guard !busy else { return }
         let u: URL
-        switch ServerConfig.check(address) {
+        switch ServerConfig.check(ServerConfig.typed(address)) {
         case .success(let url): u = url
         case .failure(let p): error = ServerAddressSheet.text(p); return
         }
@@ -359,7 +359,7 @@ struct ServerAddressSheet: View {
     /// Kept only once the server answers on it (APIClient.probe); a refused one is said, not changed.
     private func save() {
         let u: URL
-        switch ServerConfig.check(text) {
+        switch ServerConfig.check(ServerConfig.typed(text)) {
         case .success(let url): u = url
         case .failure(let p): problem = Self.text(p); return
         }

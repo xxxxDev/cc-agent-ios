@@ -44,6 +44,17 @@ struct ServerConfig: Sendable, Equatable {
         return .success(u)
     }
 
+    /// An address as someone types it: a host by its name or number, with a port or not, is meant
+    /// as https. Each part of the name begins and ends with a letter or a digit (a hyphen only
+    /// inside it). Anything else (a scheme given, a user, a path, a port that is none, a part that
+    /// begins or ends with a hyphen) goes to the check as it was typed; nothing is tried over http instead.
+    static func typed(_ text: String) -> String {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let m = t.wholeMatch(of: /(localhost|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)(?::([0-9]{1,5}))?/.ignoresCase()) else { return t }
+        if let p = m.2 { guard let n = Int(p), (1...65535).contains(n) else { return t } }
+        return "https://" + t.lowercased()
+    }
+
     /// Nil when it is not such an address.
     static func normalized(_ text: String) -> URL? { try? check(text).get() }
 
