@@ -34,7 +34,11 @@ final class TerminalSocket: NSObject {
     @ObservationIgnored private var watchdog: Task<Void, Never>?
     @ObservationIgnored private var disposed = false
     @ObservationIgnored private var background = false
+    /// When the line now being made was asked for; nil once it is up, has closed or was let go.
+    @ObservationIgnored private var began: Date?
 
+    /// How long a line being made is left to come up before coming back in front makes another.
+    static let comingUp: Double = 10
     static let delays: [Double] = [1, 2, 4, 8, 15]
     static let maxAttempts = 8
 
@@ -85,6 +89,7 @@ final class TerminalSocket: NSObject {
         let t = s.webSocketTask(with: req)
         t.maximumMessageSize = 4 << 20
         task = t
+        began = Date()
         t.resume()
         receive(t)
     }
@@ -121,7 +126,7 @@ final class TerminalSocket: NSObject {
     func wentBackground() {
         background = true
         let old = task
-        task = nil; open = false
+        task = nil; open = false; began = nil
         status = "終端已離線"
         retryTask?.cancel(); retryTask = nil
         old?.cancel(with: .goingAway, reason: nil)
@@ -131,6 +136,10 @@ final class TerminalSocket: NSObject {
     func cameForward() {
         background = false
         if !refused { retries = 0 }
+        // A line still coming up is left to: another one would only drop it for a second handshake
+        // (the page shown as the app comes in front is both started and told it is in front).
+        // One that has taken too long is made again, as before.
+        if task != nil, !open, let began, Date().timeIntervalSince(began) < Self.comingUp { return }
         if task == nil || !open || Date().timeIntervalSince(lastHeard) >= 40 { connect() }
     }
 
@@ -138,7 +147,7 @@ final class TerminalSocket: NSObject {
         disposed = true
         watchdog?.cancel(); retryTask?.cancel()
         task?.cancel(with: .goingAway, reason: nil)
-        task = nil; open = false
+        task = nil; open = false; began = nil
         status = "終端已離線"
         session?.invalidateAndCancel()
     }
@@ -170,7 +179,7 @@ final class TerminalSocket: NSObject {
 
     fileprivate func opened(_ t: URLSessionWebSocketTask) {
         guard t === task else { return }
-        openedAt = Date(); open = true
+        openedAt = Date(); open = true; began = nil
         line += 1
         status = "終端已連線"
         lastHeard = Date()
@@ -179,7 +188,7 @@ final class TerminalSocket: NSObject {
 
     fileprivate func closed(_ t: URLSessionWebSocketTask) {
         guard t === task else { return }
-        task = nil; open = false
+        task = nil; open = false; began = nil
         refused = openedAt == nil
         if let at = openedAt, Date().timeIntervalSince(at) > 5 { retries = 0 }
         let reason = refused || failed ? (hostTerminal ? "附接失敗，請確認登入與連線" : "附接失敗，請確認登入與 Claude 狀態") : "終端已離線"
