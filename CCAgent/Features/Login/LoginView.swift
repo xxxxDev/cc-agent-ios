@@ -250,9 +250,11 @@ struct QRSignInBox: View {
     @State private var state = "loading"
     @State private var left = 60
 
-    private var note: String {
+    private var note: String { Self.note(state, left: left) }
+    static func note(_ state: String, left: Int) -> String {
         switch state {
         case "denied": return L.t("手機拒絕了這次登入", "The phone refused this sign-in")
+        case "incomplete": return L.t("已核准，但這台裝置沒有收到登入資料，請再掃一次", "Approved, but the sign-in did not reach this device. Scan again.")
         case "error": return L.t("暫時無法產生 QR code", "Could not make a QR code right now")
         case "loading": return L.t("產生中…", "Making…")
         default: return L.t("手機：設定 → 掃碼登入 → 掃描", "On the phone: Settings → QR sign-in → Scan") + " · \(left) " + L.t("秒後更新", "s until refreshed")
@@ -308,6 +310,8 @@ struct QRSignInBox: View {
             switch status {
             case "approved": return
             case "denied": state = "denied"; request = nil; await pause(3)
+            // Approved without the session: not signed in. Said, and a new code follows.
+            case "incomplete": state = "incomplete"; request = nil; await pause(4)
             case "expired": request = nil
             // Gone early: wait before asking again, so a flood does not spend this address's caps.
             case "unknown": state = "loading"; request = nil; await pause(15)

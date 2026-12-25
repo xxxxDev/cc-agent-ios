@@ -379,7 +379,8 @@ final class AppState {
             return try await c.call("POST", "auth/qr/start", json: username.isEmpty ? [:] : ["username": username])
         }
     }
-    /// approved (and signed in), denied, expired, unknown or waiting. Asked only of the server
+    /// approved (and signed in), incomplete (approved, but the session did not come with it: not
+    /// signed in), denied, expired, unknown or waiting. Asked only of the server
     /// that made the request (`issuer`, the client startQR used): another one chosen since, or
     /// the same address saved again, and nothing is sent.
     /// Asked in a jar of its own: the session an approval sets lands there, and is moved into the
@@ -394,10 +395,14 @@ final class AppState {
         let (d, _) = try await on(c) { try await own.send(own.makeRequest("GET", "auth/qr/poll", query: ["id": q.id], headers: ["X-QR-Poll": q.poll])) }
         if Task.isCancelled || mine != signIns { throw CancellationError() }
         let r: Reply = try c.decode(d)
-        if r.status == "approved", let u = r.user {
-            if let s = own.sessionCookie { c.adoptSession(s) }
-            signedIn(u)
-        }
+        guard r.status == "approved" else { return r.status }
+        // Approved signs in only with the account it names and the session this very request was
+        // given (its jar began without one, so one in use before does not count). With either
+        // missing nothing is signed in, kept or started, the session in use stays as it is, and
+        // the box is told ("incomplete") so that it says so and shows a new code.
+        guard let u = r.user, let s = own.sessionCookie, !s.isEmpty else { return "incomplete" }
+        c.adoptSession(s)
+        signedIn(u)
         return r.status
     }
 
