@@ -276,7 +276,8 @@ struct Composer: View {
                         .padding(.horizontal, -ComposerField.side)
                         .onChange(of: text) { was, t in
                             if t.isEmpty { picked = []; placed = nil; return }
-                            if placed == t { placed = nil; return }
+                            let own = placed == t; placed = nil
+                            if own { return }
                             let keep = MentionPicks.remap(picked, was: was, now: t, caret: caret).filter { MentionPicks.holds(t, $0) }
                             if keep != picked { picked = keep }
                         }
@@ -315,10 +316,11 @@ struct Composer: View {
         .onChange(of: slashText.hasPrefix("/") ? (slashTarget?.id ?? "-") : "") { _, now in if !now.isEmpty { Task { await loadSlash() } } }
         .onAppear {
             guard let s = ComposerDrafts.shared.take(base) else { return }
-            if text.isEmpty { text = s.text }
+            // The words come back with the names picked in them, already in their places: not an edit
+            // to place them by again. Words already in the box keep their own.
+            if text.isEmpty, !s.text.isEmpty { placed = s.text; text = s.text; picked = s.picked }
             if drafts.isEmpty { drafts = s.drafts }
             if replyTo == nil { replyTo = s.reply }
-            if picked.isEmpty { picked = s.picked }
         }
         .onDisappear { ComposerDrafts.shared.keep(base, .init(text: text, drafts: drafts, reply: replyTo, picked: picked)) }
         // Also what was given before the box was there (a report handed over while the terminal showed).
