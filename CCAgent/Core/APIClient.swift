@@ -205,11 +205,14 @@ final class APIClient: @unchecked Sendable {
         _ = try? await send(makeRequest("GET", "health"), retries: 0)
     }
 
+    /// `waits`: false for a request that leaves now or not at all. Whoever asks has waited for
+    /// the token a first request needs (ensureCSRF) and looked again at what it is for; nothing
+    /// more is waited for before it leaves.
     @discardableResult
-    func send(_ request: URLRequest, retries: Int = 1) async throws -> (Data, HTTPURLResponse) {
+    func send(_ request: URLRequest, retries: Int = 1, waits: Bool = true) async throws -> (Data, HTTPURLResponse) {
         var req = request
         if req.httpMethod != "GET", req.value(forHTTPHeaderField: "X-CSRF-Token") == nil, !(req.url?.path.hasSuffix("/auth/login") ?? false) {
-            await ensureCSRF()
+            if waits { await ensureCSRF() }
             if let t = cookie("csrf_token") { req.setValue(t, forHTTPHeaderField: "X-CSRF-Token") }
         }
         let data: Data, resp: URLResponse
@@ -276,17 +279,19 @@ final class APIClient: @unchecked Sendable {
         }
     }
 
-    func call<T: Decodable>(_ method: String, _ path: String, json: JSONBody? = nil, query: [String: String?] = [:], as: T.Type = T.self, timeout: TimeInterval? = nil) async throws -> T {
+    /// `retries`: how many times a 429 that names a short wait is waited out and the request sent
+    /// again by itself (send). 0 for what someone pressed and must not go twice on one press.
+    func call<T: Decodable>(_ method: String, _ path: String, json: JSONBody? = nil, query: [String: String?] = [:], as: T.Type = T.self, timeout: TimeInterval? = nil, retries: Int = 1, waits: Bool = true) async throws -> T {
         let body = json?.data ?? (method == "GET" || method == "DELETE" ? nil : Data("{}".utf8))
         var r = makeRequest(method, path, query: query, body: body)
         if let timeout { r.timeoutInterval = timeout }
-        let (d, _) = try await send(r)
+        let (d, _) = try await send(r, retries: retries, waits: waits)
         return try decode(d)
     }
 
     @discardableResult
-    func call(_ method: String, _ path: String, json: JSONBody? = nil, query: [String: String?] = [:]) async throws -> JSONValue {
-        try await call(method, path, json: json, query: query, as: JSONValue.self)
+    func call(_ method: String, _ path: String, json: JSONBody? = nil, query: [String: String?] = [:], retries: Int = 1, waits: Bool = true) async throws -> JSONValue {
+        try await call(method, path, json: json, query: query, as: JSONValue.self, retries: retries, waits: waits)
     }
 
     /// Raw bytes (attachments, thumbnails, avatars) with the session cookie.

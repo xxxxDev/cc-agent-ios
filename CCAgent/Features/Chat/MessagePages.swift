@@ -53,6 +53,9 @@ struct RowLook: Equatable {
     var found: String?
     var lifted: String?
     var day = MessageBubble.today
+    /// The message 立即送出 stands by, and whether it is on its way.
+    var waiting: String?
+    var sendingNow = false
 
     /// For one page: only what is in it.
     func on(_ ids: Set<String>) -> RowLook {
@@ -60,6 +63,7 @@ struct RowLook: Equatable {
         if let i = inspected, !ids.contains(i) { l.inspected = nil }
         if let i = found, !ids.contains(i) { l.found = nil }
         if let i = lifted, !ids.contains(i) { l.lifted = nil }
+        if let i = waiting, !ids.contains(i) { l.waiting = nil; l.sendingNow = false }
         return l
     }
 }

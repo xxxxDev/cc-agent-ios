@@ -23,8 +23,10 @@ struct AgentProfileSheet: View {
     @State private var photo: PhotosPickerItem?
     @State private var diagOpen = false
     @State private var copied = false
-    @State private var reported = false
-    @State private var reporting = false
+    /// The server a diagnostic report was sent to, and the one a report is on its way to: the
+    /// button says so only while that server's view is the one showing.
+    @State private var reported: APIClient?
+    @State private var reporting: APIClient?
     @State private var dialogs = AdminPageDialogs()
 
     private var raw: JSONValue { model.detail?.raw ?? .object([:]) }
@@ -555,18 +557,30 @@ extension AgentProfileSheet {
                     UIPasteboard.general.string = diagnosticText; copied = true
                     Task { try? await Task.sleep(for: .seconds(2)); copied = false }
                 }
-                diagButton(reported ? L.t("已回報", "Reported") : L.t("回報診斷", "Report diagnostics")) {
-                    guard !reporting else { return }
+                // What is asked, sent and said belongs to the server whose view shows when the
+                // button is pressed: confirmed after another server's view took its place, nothing
+                // is sent; answered after it, nothing is said, and a report of the new view is
+                // not held up by it.
+                let shown = model.shownFrom
+                diagButton(shown != nil && reported === shown ? L.t("已回報", "Reported") : L.t("回報診斷", "Report diagnostics")) {
+                    guard let shown, reporting !== shown else { return }
                     dialogs.confirm = ConfirmRequest(title: L.t("回報診斷", "Report diagnostics"), text: L.t("把下方的診斷資訊送給管理員？", "Send the diagnostics below to the admins?"), action: L.t("好", "OK")) {
-                        reporting = true
+                        guard model.shownFrom === shown, app.serves(shown), reporting !== shown else { return }
+                        reporting = shown
                         Task {
-                            if await model.sendDiagnostics(app, text: diagnosticText) { reported = true; app.say(L.t("已回報給管理員", "Sent to the admins")) }
-                            else { dialogs.alert(model.error ?? L.t("回報失敗", "Reporting failed")) }
-                            reporting = false
+                            let sent = await model.sendDiagnostics(app, text: diagnosticText, asked: shown)
+                            if reporting === shown { reporting = nil }
+                            guard model.shownFrom === shown, app.serves(shown) else { return }
+                            if sent { reported = shown; app.say(L.t("已回報給管理員", "Sent to the admins")); return }
+                            let said = model.error ?? L.t("回報失敗", "Reporting failed")
+                            // The question's own box is still going away (as dialogs.alert waits); the window is looked at once more after it.
+                            try? await Task.sleep(for: .milliseconds(350))
+                            guard model.shownFrom === shown, app.serves(shown) else { return }
+                            dialogs.show(ConfirmRequest(title: "CC Agent", text: said))
                         }
                     }
                 }
-                .opacity(reporting ? 0.5 : 1)
+                .opacity(shown != nil && reporting === shown ? 0.5 : 1)
                 Text(diagnosticText).font(.system(size: 12, design: .monospaced)).foregroundStyle(DP.text2).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

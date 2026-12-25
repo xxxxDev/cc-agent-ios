@@ -57,6 +57,8 @@ struct ConversationView: View {
     @State private var chatHidden = false
     @State private var navOrder: [String] = ConversationView.navAll
     @State private var transcriptSwitch = false
+    /// What the operation shield shows, nil when it is down.
+    @State private var shielded: String?
     /// The bubble whose turn Transcript 檢視 shows.
     @State private var inspectId: String?
     @Environment(\.closeDetail) private var closeDetail
@@ -565,7 +567,8 @@ struct ConversationView: View {
         var icons: [String: String] = [:]
         for t in model.detail?.raw["peerLink"]?["targets"]?.array ?? [] { if let p = t["pairId"]?.string, let i = t["icon"]?.string, icons[p] == nil { icons[p] = i } }
         let inspect = side == "transcript" && app.wide && operationKind == nil
-        return RowLook(avatar: model.agent?.avatar, isAdmin: isAdmin, icons: icons, inspect: inspect, inspected: inspect ? inspectId : nil, found: foundId, lifted: liftedId)
+        return RowLook(avatar: model.agent?.avatar, isAdmin: isAdmin, icons: icons, inspect: inspect, inspected: inspect ? inspectId : nil, found: foundId, lifted: liftedId,
+                       waiting: isAdmin ? model.waitingId : nil, sendingNow: model.sendingNow)
     }
 
     /// Reads nothing of the agent itself: its page would be drawn again with every change there.
@@ -588,10 +591,26 @@ struct ConversationView: View {
                       found: look.found == m.id,
                       peerIcon: m.peer?["pairId"]?.string.flatMap { look.icons[$0] },
                       onInspect: look.inspect ? { inspectId = inspectId == m.id ? nil : m.id } : nil,
-                      inspected: look.inspect && look.inspected == m.id)
+                      inspected: look.inspect && look.inspected == m.id,
+                      onSendNow: look.isAdmin && look.waiting == m.id ? { askSendNow() } : nil,
+                      sendingNow: look.waiting == m.id && look.sendingNow)
             .equatable()
             .accessibilityAction(named: L.t("回覆", "Reply")) { replyTo = m }
             .accessibilityAction(named: L.t("複製", "Copy")) { UIPasteboard.general.string = m.text ?? "" }
+    }
+
+    /// It takes everything that waits, not this message alone, and may cut a reply off: said first.
+    private func askSendNow() {
+        // Asked about what waits on this server: another chosen before the answer, and nothing is sent.
+        let asked = app.client
+        editor.pageConfirm = ConfirmRequest(title: L.t("立即送出", "Send now"),
+                                            text: L.t("會讓 Agent 現在就讀到所有等待中的訊息；正在寫的回覆可能會被切斷。", "The agent reads every waiting message now; a reply being written may be cut off."),
+                                            action: L.t("立即送出", "Send now")) {
+            guard asked === app.client else { return }
+            // Read by itself while this was asked.
+            guard model.waitingId != nil else { app.say(L.t("這則訊息已經讀到了，不用再送", "The agent has already read this message")); return }
+            Task { await model.sendNow(app) }
+        }
     }
 
     /// Held still on a bubble (bubbleGestures.js openMenu): the page dims, the bubble lifts
@@ -929,7 +948,21 @@ struct ConversationView: View {
     }
 
     private var operationShield: some View {
-        OperationShield(kind: operationKind, agent: model.agent, since: ISO.date(raw?["compactingSince"]?.string), startedAt: model.operationGeneration)
+        OperationShield(kind: operationKind, agent: model.agent, since: ISO.date(raw?["compactingSince"]?.string), startedAt: model.operationGeneration,
+                        choice: answerable.map { AnyView(choiceCard($0)) }, showing: $shielded)
+    }
+
+    /// The terminal menu waiting for an answer, for an admin: it holds a start up until someone
+    /// answers it, so the waking shield shows its card itself, above what it covers.
+    private var answerable: TerminalPrompt? {
+        guard isAdmin, let tp = model.agent?.terminalPrompt, tp.key?.isEmpty == false else { return nil }
+        return tp
+    }
+    private func choiceCard(_ tp: TerminalPrompt) -> some View {
+        let key = tp.key ?? ""
+        return TerminalChoiceCard(prompt: tp, busy: model.choosing == key, choose: { idx in await model.chooseTerminal(app, key: key, index: idx) },
+                                  openTerminal: canTerminal && terminalSwitch ? { terminalOpen = true } : nil)
+            .id(key)  // another menu is another card: a press begun on the one before does not land on it
     }
 
     /// Watched only while it is the page showing: a chat left open in another tab marks nothing read.
@@ -947,13 +980,7 @@ struct ConversationView: View {
     }
 
     @ViewBuilder private var cards: some View {
-        if let a = model.agent {
-            if isAdmin, let tp = a.terminalPrompt, let key = tp.key {
-                TerminalChoiceCard(prompt: tp, choose: { idx in await model.chooseTerminal(app, key: key, index: idx) },
-                                   openTerminal: canTerminal && terminalSwitch ? { terminalOpen = true } : nil)
-                    .padding(.top, 28)
-            }
-        }
+        if let tp = answerable, shielded != "start" { choiceCard(tp).padding(.top, 28) }
     }
 }
 
@@ -997,19 +1024,38 @@ struct OperationShield: View {
     var since: Date?
     /// The generation the chat's own operation began at.
     var startedAt: Int?
+    /// The terminal menu's card: usable while the agent starts, the rest stays covered.
+    var choice: AnyView?
+    /// What is shown now, the end of a wake included.
+    var showing: Binding<String?> = .constant(nil)
     /// After a wake: 1 the first step ticked, 2 both (useWakeDone).
     @State private var wake = 0
     @State private var ticked = false
     @State private var timer: Task<Void, Never>?
 
+    private var shown: String? { kind ?? (wake > 0 ? "start" : nil) }
+
     var body: some View {
         ZStack {
-            if let k = kind ?? (wake > 0 ? "start" : nil) {
+            if let k = shown {
                 Color.black.opacity(0.25).ignoresSafeArea()
-                // Compacting says how long it has run, every second.
-                TimelineView(.periodic(from: .now, by: 1)) { _ in card(k) }
+                if k == "start", let choice {
+                    GeometryReader { g in
+                        ScrollView {
+                            VStack(spacing: 20) {
+                                progress(k)
+                                choice.background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(DP.panel).padding(.horizontal, 16))
+                                    .frame(maxWidth: 560)
+                            }
+                            .padding(.vertical, 16)
+                            .frame(maxWidth: .infinity, minHeight: g.size.height)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                    }
+                } else { progress(k) }
             }
         }
+        .onChange(of: shown, initial: true) { _, k in showing.wrappedValue = k }
         .onChange(of: agent?.id) { _, _ in timer?.cancel(); wake = 0; ticked = false }
         .onChange(of: agent?.phase) { _, p in if kind == "start", p == "ready" { ticked = true } }
         .onChange(of: kind) { was, now in
@@ -1029,6 +1075,9 @@ struct OperationShield: View {
             }
         }
     }
+
+    /// Compacting says how long it has run, every second.
+    private func progress(_ k: String) -> some View { TimelineView(.periodic(from: .now, by: 1)) { _ in card(k) } }
 
     private func card(_ k: String) -> some View {
         VStack(spacing: 12) {

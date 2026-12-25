@@ -101,6 +101,9 @@ struct MessageBubble: View {
     /// the chosen one framed in blue with its copy and reply by the time.
     var onInspect: (() -> Void)? = nil
     var inspected = false
+    /// Not read yet by a busy agent, the newest such: 立即送出 stands by its time.
+    var onSendNow: (() -> Void)? = nil
+    var sendingNow = false
     /// What its words depend on besides: 今天 or 昨天 by the time, and the language.
     var day = MessageBubble.today
     nonisolated static var today: String { "\(L.english) \(Calendar.current.startOfDay(for: .now).timeIntervalSince1970)" }
@@ -279,6 +282,14 @@ struct MessageBubble: View {
             HStack(spacing: 0) {
                 if sent && (hovering || inspected) { hoverButtons.padding(.trailing, 4) }
                 Text(footerText)
+                if let onSendNow {
+                    Text(" · ")
+                    Button(action: onSendNow) {
+                        Text(L.t("立即送出", "Send now")).fontWeight(.semibold).foregroundStyle(DP.accentBlue).opacity(sendingNow ? 0.45 : 1)
+                            .contentShape(Rectangle().inset(by: -12))
+                    }
+                    .buttonStyle(.plain).disabled(sendingNow).accessibilityIdentifier("chat.sendNow")
+                }
                 if message.failed == true { Image(systemName: "exclamationmark.circle").foregroundStyle(DP.red).padding(.leading, 4) }
                 if !sent && (hovering || inspected) { hoverButtons.padding(.leading, 4) }
             }
@@ -414,6 +425,7 @@ extension MessageBubble: @MainActor Equatable {
         a.message == b.message && a.quote == b.quote && a.agentId == b.agentId && a.avatar == b.avatar && a.isAdmin == b.isAdmin
             && a.hidden == b.hidden && a.lifted == b.lifted && a.found == b.found && a.peerIcon == b.peerIcon && a.day == b.day
             && a.inspected == b.inspected && (a.onInspect == nil) == (b.onInspect == nil)
+            && (a.onSendNow == nil) == (b.onSendNow == nil) && a.sendingNow == b.sendingNow
     }
 }
 
@@ -1006,15 +1018,12 @@ struct PermissionCard: View {
 /// TerminalPromptCard.vue: what the terminal asks, its numbered choices, Esc.
 struct TerminalChoiceCard: View {
     let prompt: TerminalPrompt
+    /// An answer is on its way.
+    var busy = false
     var choose: (Int?) async -> Void
     /// Set when the chat can show its Claude terminal (TerminalPromptCard.vue canOpen).
     var openTerminal: (() -> Void)? = nil
-    @State private var busy = false
-    private func go(_ i: Int?) {
-        guard !busy else { return }
-        busy = true
-        Task { await choose(i); busy = false }
-    }
+    private func go(_ i: Int?) { Task { await choose(i) } }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(prompt.title ?? L.t("終端機在等你選擇", "The terminal is waiting for your choice"), systemImage: "terminal").font(.system(size: 13, weight: .semibold)).foregroundStyle(DP.orange)
@@ -1030,7 +1039,7 @@ struct TerminalChoiceCard: View {
                     .background(RoundedRectangle(cornerRadius: 12).fill(prompt.selected == i ? DP.text.opacity(0.16) : DP.text.opacity(0.07)))
                     .foregroundStyle(DP.text)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.plain).disabled(busy)
             }
             HStack(spacing: 10) {
                 Button(L.t("取消（Esc）", "Cancel (Esc)")) { go(nil) }.buttonStyle(TonalButton()).disabled(busy)

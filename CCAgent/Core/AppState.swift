@@ -195,6 +195,7 @@ final class AppState {
         let next = ServerConfig(baseURL: url)
         if hasServer, next.origin != config.origin {
             signIns += 1
+            leaving = true
             if client.sessionCookie != nil {
                 var r = client.makeRequest("POST", "auth/logout", body: Data("{}".utf8))
                 r.timeoutInterval = 8
@@ -210,10 +211,16 @@ final class AppState {
         config.save()
         hasServer = true
         client = makeClient(config)
+        leaving = false
         user = nil
         phase = .checking
         Task { await bootstrap() }
     }
+    /// Another server is being changed to: the one in use is told it is left, which takes a
+    /// moment, and a page of it still coming in a few at a time stops there.
+    @ObservationIgnored private(set) var leaving = false
+    /// The server in use, and not one being left.
+    func serves(_ c: APIClient) -> Bool { c === client && !leaving }
 
     // MARK: sign-in
 

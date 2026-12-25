@@ -223,17 +223,23 @@ import UIKit
     private func stopAndReport() async {
         guard let app, let id = agentId else { return }
         stop()
-        let who = app.user?.id
-        guard let raw = try? await app.client.call("GET", "conversations/\(id)") else {
-            if app.user?.id == who, agentId == id { offerCopy(id) }
+        // The report is one server's: read from it, sent to it and said while it is the one in
+        // use. Signed out, someone else in, or another server being changed to meanwhile:
+        // nothing more is read, sent or said.
+        let who = app.user?.id, c = app.client
+        func still() -> Bool { app.serves(c) && app.user?.id == who && agentId == id }
+        guard still() else { return }
+        guard let raw = try? await c.call("GET", "conversations/\(id)") else {
+            if still() { offerCopy(id) }
             return
         }
-        // Signed out, or someone else in, while it was read: nothing is sent.
-        guard app.user?.id == who, agentId == id else { return }
+        // The token a first request waits for is waited for here; looked at once more after it.
+        await c.ensureCSRF()
+        guard still() else { return }
         do {
-            try await DiagnosticsText.send(app, agentId: id, text: DiagnosticsText.text(raw))
-            app.say(L.t("已回報給管理員", "Sent to the admins"))
-        } catch { say((error as? APIError)?.message ?? error.localizedDescription) }
+            try await DiagnosticsText.send(c, agentId: id, text: DiagnosticsText.text(raw))
+            if still() { app.say(L.t("已回報給管理員", "Sent to the admins")) }
+        } catch { if still() { say((error as? APIError)?.message ?? error.localizedDescription) } }
     }
     /// The agent is gone, or no longer this account's: nothing is sent; the text can be copied.
     private func offerCopy(_ id: String) {
@@ -339,7 +345,10 @@ import UIKit
     }
 
     static var build: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
-    static func send(_ app: AppState, agentId: String, text: String) async throws {
-        _ = try await app.client.call("POST", "diagnostic-reports", json: ["conversationId": agentId, "text": text, "build": "ios-" + build])
+    /// To the server it was read from, one time only and without waiting before it leaves
+    /// (sent again by itself after a wait, or held up for the token, it could leave after
+    /// another server was chosen): whoever asks has waited for the token and looked again.
+    static func send(_ c: APIClient, agentId: String, text: String) async throws {
+        _ = try await c.call("POST", "diagnostic-reports", json: ["conversationId": agentId, "text": text, "build": "ios-" + build], retries: 0, waits: false)
     }
 }
