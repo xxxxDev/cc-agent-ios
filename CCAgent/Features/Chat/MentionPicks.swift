@@ -64,6 +64,14 @@ enum MentionPicks {
     }
     static func trimLeading(_ s: String) -> String { String(s.drop { $0.isWhitespace || $0.isNewline }) }
 
+    /// What follows `name` when the text opens with it, unit for unit, as the server's startsWith
+    /// reads it. "é" can be one unit or two: Swift's hasPrefix takes either for the other, and the
+    /// length of one then does not cut the other.
+    static func rest(_ text: String, after name: String) -> String? {
+        guard text.utf16.starts(with: name.utf16) else { return nil }
+        return (text as NSString).substring(from: name.utf16.count)
+    }
+
     /// A group member a "@name /command" draft is for (GroupRoomPage.vue slashTarget): the member
     /// picked for the opening name while still in the group under that name; typed by hand, only
     /// when exactly one member's whole name opens the text and it could not be everyone (@All).
@@ -71,19 +79,15 @@ enum MentionPicks {
         guard text.hasPrefix("@") else { return nil }
         func command(_ id: String, _ title: String) -> (id: String, prefix: String)? {
             let prefix = "@" + title + " "
-            return text.hasPrefix(prefix) && text.dropFirst(prefix.count).hasPrefix("/") ? (id, prefix) : nil
+            return rest(text, after: prefix)?.hasPrefix("/") == true ? (id, prefix) : nil
         }
         if let first = picks.first(where: { $0.at == 0 && holds(text, $0) }) {
             guard first.id != "all", members.contains(where: { $0.id == first.id && $0.title == first.title }) else { return nil }
             return command(first.id, first.title)
         }
-        let s = text as NSString
-        let can = members.filter { m in
-            let n = ("@" + m.title as NSString).length
-            return !m.title.isEmpty && text.hasPrefix("@" + m.title) && endsName(s.substring(from: n))
-        }
+        let can = members.filter { m in !m.title.isEmpty && rest(text, after: "@" + m.title).map(endsName) == true }
         guard can.count == 1, can[0].title.lowercased() != "all" else { return nil }
-        if text.lowercased().hasPrefix("@all"), endsName(s.substring(from: 4)) { return nil }
+        if text.lowercased().hasPrefix("@all"), endsName((text as NSString).substring(from: 4)) { return nil }
         return command(can[0].id, can[0].title)
     }
 }
