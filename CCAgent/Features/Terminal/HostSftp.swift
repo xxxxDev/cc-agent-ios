@@ -490,7 +490,8 @@ final class SftpModel {
     func refreshTransfers(bound b: Bound? = nil) async {
         poll?.cancel()
         let was = b?.era ?? era, c = b == nil ? client : b!.client, host = hostId
-        guard was == era else { return }
+        // The page gone: its answer would change nothing, so it is not asked for either.
+        guard was == era, active else { return }
         listReads += 1
         let mine = listReads
         let got: Result<JSONValue, Error>
