@@ -196,11 +196,7 @@ final class AppState {
         if hasServer, next.origin != config.origin {
             signIns += 1
             leaving = true
-            if client.sessionCookie != nil {
-                var r = client.makeRequest("POST", "auth/logout", body: Data("{}".utf8))
-                r.timeoutInterval = 8
-                _ = try? await client.send(r, retries: 0)
-            }
+            await tellLeft(client)
             Keychain.delete(account: "loginKey " + config.origin)
             forgetSession()
         }
@@ -216,11 +212,46 @@ final class AppState {
         phase = .checking
         Task { await bootstrap() }
     }
+    /// How long a server being left is waited for, all of it together: the token its first
+    /// request needs and the sign-out itself.
+    static let leavingLimit: Duration = .seconds(8)
+    /// The server being left is told to end its session, once. Not done by the limit, the change
+    /// goes on without it (whether the session ended there is then not known): a request does not
+    /// end by being cancelled (APIClient.send), so it is left to itself, on a client no longer in
+    /// use, and a token that comes too late sends no sign-out.
+    private func tellLeft(_ c: APIClient) async {
+        guard c.sessionCookie != nil else { return }
+        let clock = ContinuousClock(), end = clock.now + Self.leavingLimit, most = TimeInterval(Self.leavingLimit.components.seconds)
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var waiting = true
+            func goOn() { if waiting { waiting = false; done.resume() } }
+            let limit = Task { try? await clock.sleep(until: end); goOn() }
+            Task {
+                await c.ensureCSRF(timeout: most)
+                if clock.now < end {
+                    var r = c.makeRequest("POST", "auth/logout", body: Data("{}".utf8))
+                    r.timeoutInterval = most
+                    _ = try? await c.send(r, retries: 0, waits: false)
+                }
+                limit.cancel()
+                goOn()
+            }
+        }
+    }
     /// Another server is being changed to: the one in use is told it is left, which takes a
     /// moment, and a page of it still coming in a few at a time stops there.
     @ObservationIgnored private(set) var leaving = false
     /// The server in use, and not one being left.
     func serves(_ c: APIClient) -> Bool { c === client && !leaving }
+
+    /// Where something begins: the server in use and who is signed in on it. What waits for an
+    /// answer or a choice in between goes on, asks further and says anything only while both are
+    /// still so (holds); going away and coming back is not.
+    struct Seat { let client: APIClient; let user: String? }
+    var seat: Seat { Seat(client: client, user: user?.id) }
+    func holds(_ s: Seat) -> Bool { serves(s.client) && user?.id == s.user }
+    /// The same for a request that may have to wait before it leaves.
+    func still(_ s: Seat) -> APIClient.Still { { self.holds(s) } }
 
     // MARK: sign-in
 

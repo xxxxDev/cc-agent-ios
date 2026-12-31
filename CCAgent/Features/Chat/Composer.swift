@@ -483,12 +483,16 @@ struct Composer: View {
     /// What goes to the agent, taken out of the box; nil when it ran as a command, went to a
     /// group, or stays.
     private func take() async -> Outgoing? {
+        // Whatever is waited for here, nothing goes once this server is left (the page may be gone,
+        // this work is not).
+        let seat = app.seat
         // A file whose upload failed goes again first; one that fails again keeps its mark and
         // the message stays in the box (attachmentDrafts.js upload).
         let failed = drafts.filter { $0.error != nil }
         if !failed.isEmpty {
             for d in failed { start(d) }
             for d in failed { await d.task?.value }
+            guard app.holds(seat) else { return nil }
             if let e = failed.first(where: { d in d.error != nil && drafts.contains { $0.id == d.id } })?.error { alertText = e; return nil }
         }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -508,6 +512,7 @@ struct Composer: View {
             if SlashCommands.looksLike(cmd) {
                 // Checked against a fresh list first (resolveTerminal awaits it).
                 await loadSlash()
+                guard app.holds(seat) else { return nil }
                 if memberModels[target.id]?.commands.terminal(cmd) != nil {
                     if await run(target.id, cmd, t, picks), text == typed { text = ""; picked = [] }
                     return nil
@@ -520,6 +525,7 @@ struct Composer: View {
         }
         if app.user?.isAdmin == true, files.isEmpty, model.agent?.mode == "claude", SlashCommands.looksLike(t) {
             await model.loadCommands(app)
+            guard app.holds(seat) else { return nil }
             if model.commands.terminal(t) != nil {
                 if let card = await model.runCommand(app, t) {
                     if text == typed { text = ""; picked = [] }

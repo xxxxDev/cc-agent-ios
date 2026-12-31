@@ -421,6 +421,7 @@ struct GroupRoomView: View {
     /// message. Nothing is sent by itself. True once it is known to be stored.
     private func send(_ text: String, reply: String?, mentions picks: [MentionPick]) async -> Bool {
         guard let owner = app.user?.id else { return false }
+        let seat = app.seat
         let gid = groupId, unsent = GroupUnsent.shared
         let print = GroupUnsent.print(owner: owner, group: gid, text: text, picks: picks, quote: reply)
         var key = unsent.find(owner: owner, group: gid, print: print)?.key ?? {
@@ -432,15 +433,18 @@ struct GroupRoomView: View {
             var body: [String: Any] = ["text": text, "mentions": picks.map(\.json), "requestId": key]
             if let reply { body["replyTo"] = reply }
             do {
-                let d: GroupDetail = try await app.client.call("POST", "groups/\(gid)/messages", json: JSONBody(body))
+                let d: GroupDetail = try await seat.client.call("POST", "groups/\(gid)/messages", json: JSONBody(body), still: app.still(seat))
+                guard app.holds(seat) else { return false }
                 unsent.drop(key)
                 apply(d); atBottom = true
                 return true
             } catch {
+                guard app.holds(seat) else { return false }
                 // Refused (4xx): not stored, so nothing to retry under this id.
                 if let e = error as? APIError, (400..<500).contains(e.status) { unsent.drop(key); failed(e); return false }
-                guard app.user?.id == owner else { return false }
-                switch await unknownSend(error) {
+                let choice = await unknownSend(error)
+                guard app.holds(seat) else { return false }
+                switch choice {
                 case .close: return false
                 case .retry:
                     guard unsent.record(key) != nil else { expiredSend(); return false }
@@ -450,7 +454,6 @@ struct GroupRoomView: View {
                     key = GroupUnsent.newKey()
                     unsent.keep(.init(owner: owner, group: gid, print: print, key: key, until: Date().addingTimeInterval(GroupUnsent.keepFor)))
                 }
-                guard app.user?.id == owner else { return false }
             }
         }
     }
@@ -490,11 +493,12 @@ struct GroupRoomView: View {
     /// Stored: said, and dropped. Not found: not proof it never arrived, so said as not known and kept.
     private func checkUnsent() async {
         guard let owner = app.user?.id else { return }
-        let unsent = GroupUnsent.shared
+        let seat = app.seat, unsent = GroupUnsent.shared
         for r in unsent.kept where r.owner == owner && r.group == groupId && !unsent.checked.contains(r.key) {
             unsent.checked.insert(r.key)
-            guard let v: JSONValue = try? await app.client.get("groups/\(groupId)/requests/\(r.key)") else { unsent.checked.remove(r.key); continue }
-            guard app.user?.id == owner else { return }
+            let v: JSONValue? = try? await seat.client.get("groups/\(groupId)/requests/\(r.key)")
+            guard app.holds(seat) else { return }
+            guard let v else { unsent.checked.remove(r.key); continue }
             let sent = v["sent"]?.bool == true
             if sent { unsent.drop(r.key) }
             problem = ConfirmRequest(title: L.t("傳送結果不明", "Not known whether it was sent"), text: sent
@@ -507,12 +511,14 @@ struct GroupRoomView: View {
     /// A terminal command for one member runs in its terminal, which then opens (commandInGroup).
     /// The message it was written in goes with it, with its picks, which the server checks it against.
     private func runCommand(_ memberId: String, _ command: String, text: String, picks: [MentionPick]) async -> Bool {
+        let seat = app.seat
         do {
-            let d: GroupDetail = try await app.client.call("POST", "groups/\(groupId)/command", json: JSONBody(["agentId": memberId, "command": command, "text": text, "mentions": picks.map(\.json)]))
+            let d: GroupDetail = try await seat.client.call("POST", "groups/\(groupId)/command", json: JSONBody(["agentId": memberId, "command": command, "text": text, "mentions": picks.map(\.json)]), still: app.still(seat))
+            guard app.holds(seat) else { return false }
             apply(d)
             terminalFor = members.first { $0.id == memberId }
             return true
-        } catch { failed(error); return false }
+        } catch { if app.holds(seat) { failed(error) }; return false }
     }
     private func failed(_ e: Error) {
         problem = ConfirmRequest(title: L.t("傳送失敗", "Not sent"), text: (e as? APIError)?.message ?? e.localizedDescription)

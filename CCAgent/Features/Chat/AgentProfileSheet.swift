@@ -185,6 +185,7 @@ struct AgentProfileSheet: View {
     }
 
     private func run(_ key: String, _ saved: JSONValue?) {
+        let seat = app.seat
         switch key {
         case "start": Task { await model.operate(app, "start") }
         case "restart":
@@ -192,7 +193,7 @@ struct AgentProfileSheet: View {
                 Task { await model.operate(app, "restart") }
             }, cancel: {
                 // A saved change that waits for a restart is still asked about.
-                if let saved { editor.after(app, model, saved, ask: .ask) }
+                if let saved, app.holds(seat) { editor.after(app, model, saved, ask: .ask) }
             })
         case "pause":
             editor.confirm = ConfirmRequest(title: L.t("暫停執行", "Pause"), text: L.t("暫停會中斷執行中的回覆。聊天紀錄仍會保留。", "Pausing interrupts the current reply. Chat history will be kept."), action: L.t("好", "OK")) {
@@ -256,7 +257,11 @@ extension AgentProfileSheet {
     /// agentOperation.js squarePicture: a centred square, at most 256 px, as PNG.
     private func upload(_ item: PhotosPickerItem) async {
         photo = nil
-        guard let data = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: data), let id = raw["id"]?.string else {
+        let seat = app.seat, id = raw["id"]?.string ?? ""
+        let data = try? await item.loadTransferable(type: Data.self)
+        // Reading it can take a while (a photo in iCloud): the server it was picked for is left, and it goes nowhere.
+        guard app.holds(seat) else { return }
+        guard let data, let img = UIImage(data: data), !id.isEmpty else {
             dialogs.alert(L.t("無法讀取這張圖片", "This picture could not be read")); return
         }
         let px = img.size.applying(.init(scaleX: img.scale, y: img.scale))
@@ -268,19 +273,21 @@ extension AgentProfileSheet {
         }
         do {
             _ = try await model.viewReply(app) {
-                let (d, _) = try await app.client.send(app.client.makeRequest("POST", "conversations/\(id)/avatar", body: png, contentType: "application/octet-stream"))
+                let (d, _) = try await seat.client.send(seat.client.makeRequest("POST", "conversations/\(id)/avatar", body: png, contentType: "application/octet-stream"), still: app.still(seat))
                 return (try? JSONDecoder().decode(JSONValue.self, from: d)) ?? .null
             }
-            app.say(L.t("Agent 圖像已更新", "Agent picture updated"))
-        } catch { dialogs.alert(errorText(error)) }
+            if app.holds(seat) { app.say(L.t("Agent 圖像已更新", "Agent picture updated")) }
+        } catch { if app.holds(seat) { dialogs.alert(errorText(error)) } }
     }
 
     private func resetAvatar() {
         guard let id = raw["id"]?.string else { return }
+        let seat = app.seat
         editor.confirm = ConfirmRequest(title: L.t("還原預設圖像", "Use the default picture"), text: L.t("改回預設的 Agent 圖示？", "Go back to the default agent picture?"), action: L.t("好", "OK")) {
             Task {
-                do { _ = try await model.viewReply(app) { try await app.client.call("DELETE", "conversations/\(id)/avatar") } }
-                catch { dialogs.alert(errorText(error)) }
+                guard app.holds(seat) else { return }
+                do { _ = try await model.viewReply(app) { try await seat.client.call("DELETE", "conversations/\(id)/avatar", still: app.still(seat)) } }
+                catch { if app.holds(seat) { dialogs.alert(errorText(error)) } }
             }
         }
     }
@@ -529,9 +536,16 @@ extension AgentProfileSheet {
     private func savePeer() {
         guard let id = raw["id"]?.string, let p = peer else { return }
         let body: [String: Any] = ["on": p.on, "allow": p.allow.map { ["pairId": $0.pairId, "agentId": $0.agentId] }, "autoReply": p.autoReply]
+        let seat = app.seat
         Task {
             await dialogs.withAdminAgain(app, L.t("跨機傳訊", "Peer messages"), { again in
-                try await model.viewReply(app) { try await app.client.call("POST", "conversations/\(id)/peer-link", json: JSONBody(body.merging(again) { $1 })) }
+                // Left, before asking or by the time of the answer: neither the password nor an outcome is a matter of the server now in use.
+                guard app.holds(seat) else { throw CancellationError() }
+                do {
+                    let d = try await model.viewReply(app) { try await seat.client.call("POST", "conversations/\(id)/peer-link", json: JSONBody(body.merging(again) { $1 }), still: app.still(seat)) }
+                    guard app.holds(seat) else { throw CancellationError() }
+                    return d
+                } catch { throw app.holds(seat) ? error : CancellationError() }
             }, done: { d in
                 peer = PeerDraft(d["peerLink"] ?? raw["peerLink"])
                 app.say(L.t("設定已保存", "Settings saved"))

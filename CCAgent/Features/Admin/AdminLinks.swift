@@ -18,7 +18,7 @@ final class AdminPageDialogs {
     func chain(_ c: ConfirmRequest) { Task { try? await Task.sleep(for: .milliseconds(350)); confirm = c } }
     func alert(_ text: String, title: String = "CC Agent") { chain(ConfirmRequest(title: title, text: text)) }
     /// adminAgain.js adminProblem, else the server's own words.
-    func fail(_ e: Error) { alert(Self.adminProblem(e) ?? errorText(e)) }
+    func fail(_ e: Error) { if !(e is CancellationError) { alert(Self.adminProblem(e) ?? errorText(e)) } }
 
     static func adminProblem(_ e: Error) -> String? {
         guard let e = e as? APIError else { return nil }
