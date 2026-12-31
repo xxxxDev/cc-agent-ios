@@ -67,11 +67,51 @@ final class AppState {
     /// so the list opens as it was left.
     var agentAvatars = UserDefaults.standard.object(forKey: "agentAvatars") as? Bool ?? true { didSet { UserDefaults.standard.set(agentAvatars, forKey: "agentAvatars") } }
     /// What the server's settings say of the look. One without the pictures' switch shows them.
-    func takeTabs(groups: Bool?, admin: Bool?, avatars: Bool?) {
+    /// `asked`: the read that brought it, if a read did; one overtaken changes nothing (takes).
+    func takeTabs(groups: Bool?, admin: Bool?, avatars: Bool?, asked: Asked? = nil) {
+        guard takes(asked, over: &lookTaken) else { return }
         if let groups, groups != groupsTab { groupsTab = groups }
         if let admin, admin != adminTab { adminTab = admin }
         if (avatars ?? true) != agentAvatars { agentAvatars = avatars ?? true }
     }
+    /// All of the server's settings, for the Admin page: read, or a save's answer (`asked` nil).
+    func takePrefs(_ v: JSONValue, asked: Asked? = nil) {
+        if takes(asked, over: &prefsTaken) { adminPrefs = v; adminPrefsLoaded = true }
+        takeTabs(groups: v["groupsTab"]?.bool, admin: v["adminTab"]?.bool, avatars: v["agentAvatars"]?.bool, asked: asked)
+    }
+
+    /// The server's settings asked for, or being saved: where that began (Seat), and its place
+    /// among the others. Its answer counts only for that server and that person.
+    struct Asked { let seat: Seat; fileprivate let people: Int, n: Int }
+    func askSettings() -> Asked { asks += 1; return Asked(seat: seat, people: people, n: asks) }
+    func holds(_ a: Asked) -> Bool { a.people == people && holds(a.seat) }
+    func still(_ a: Asked) -> APIClient.Still { { self.holds(a) } }
+    @ObservationIgnored private var asks = 0
+    /// The last ask whose answer was taken, for the look (which the agents' list tells too) and
+    /// for the whole set.
+    @ObservationIgnored private var lookTaken = 0
+    @ObservationIgnored private var prefsTaken = 0
+    /// Counts the changes of who is signed in: the same person back again is another sign-in.
+    @ObservationIgnored private var people = 0
+    /// May this answer be taken? A read's only when none begun after it was; a save's always,
+    /// and then no read begun before it any more: it may tell what was there before.
+    private func takes(_ a: Asked?, over last: inout Int) -> Bool {
+        guard let a else { last = asks; return true }
+        guard holds(a), a.n > last else { return false }
+        last = a.n
+        return true
+    }
+    /// Saves of the settings go one after another: each answer is the whole set, and one that
+    /// came late would put back what the next had changed.
+    func settingsTurn<T>(_ save: () async throws -> T) async rethrows -> T {
+        let before = lastSave, (line, end) = AsyncStream<Never>.makeStream()
+        lastSave = Task { for await _ in line {} }
+        await before?.value
+        defer { end.finish() }
+        return try await save()
+    }
+    @ObservationIgnored private var lastSave: Task<Void, Never>?
+
     var ownGroupsTab: Bool { user?.isAdmin == true && groupsTab }
     var ownAdminTab: Bool { user?.isAdmin == true && adminTab }
     /// Group chats open from the button beside the Agents search.
@@ -104,16 +144,18 @@ final class AppState {
     var openDiagnostics = 0
     var adminWaiting: Int { openReports + openDiagnostics }
     func loadAdminCounts() async {
-        guard let me = user, me.isAdmin else { return }
+        guard user?.isAdmin == true else { return }
+        let asked = seat
         struct R: Decodable { @Lenient var reports: [JSONValue]? }
         func open(_ r: R?) -> Int? { r.map { ($0.reports ?? []).filter { $0["status"]?.string == "open" }.count } }
-        let a = open(try? await client.get("access-reports")), b = open(try? await client.get("diagnostic-reports"))
-        guard user?.id == me.id else { return }
+        let a = open(try? await asked.client.get("access-reports")), b = open(try? await asked.client.get("diagnostic-reports"))
+        guard holds(asked) else { return }
         if let a { openReports = a }
         if let b { openDiagnostics = b }
     }
     /// Another person (or nobody) signed in: nothing of the Admin page carries over.
     private func dropAdmin() {
+        people += 1; lastSave = nil
         adminPrefs = .object([:]); adminPrefsLoaded = false; adminUsage = nil; adminScroll = nil
         openReports = 0; openDiagnostics = 0; agentsOnGroups = false; kept = [:]
     }

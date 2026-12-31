@@ -120,8 +120,11 @@ final class AgentListModel {
     func load(_ app: AppState) async {
         let order = orderSaves
         let asked = Date()
+        // Read of one server for one person; another meanwhile, and nothing of it is shown.
+        let seat = app.seat
         do {
-            var r: ConversationsReply = try await app.client.get("conversations")
+            var r: ConversationsReply = try await seat.client.get("conversations")
+            guard app.holds(seat) else { return }
             r.conversations = r.conversations?.map { c in
                 var c = c
                 if (c.unread ?? 0) > 0, let at = readAt[c.id], at >= asked { c.unread = 0 }
@@ -137,16 +140,22 @@ final class AgentListModel {
             } else { agents = fresh }
             error = nil
             loaded = true
-        } catch let e as APIError where e.isSignedOut { app.sessionEnded() }
-        catch { self.error = (error as? APIError)?.message ?? error.localizedDescription }
-        if let p: AgentListPrefs = try? await app.client.get("agent-list"), !orderBusy, order == orderSaves {
+        } catch {
+            guard app.holds(seat) else { return }
+            if let e = error as? APIError, e.isSignedOut { app.sessionEnded() }
+            else { self.error = (error as? APIError)?.message ?? error.localizedDescription }
+        }
+        let look = app.askSettings()
+        let p: AgentListPrefs? = try? await seat.client.get("agent-list")
+        guard app.holds(look) else { return }
+        if let p, !orderBusy, order == orderSaves {
             prefs = p
-            app.takeTabs(groups: p.groupsTab, admin: p.adminTab, avatars: p.agentAvatars)
+            app.takeTabs(groups: p.groupsTab, admin: p.adminTab, avatars: p.agentAvatars, asked: look)
             if let n = p.uploadMaxBytes, n > 0 { app.uploadMaxBytes = n }
         }
         app.unreadTotal = unreadTotal
         // How long a deleted agent is kept; at most once a minute.
-        if app.user?.isAdmin == true, Date.now.timeIntervalSince(prefsRead) > 60, let p: JSONValue = try? await app.client.get("preferences") {
+        if app.user?.isAdmin == true, Date.now.timeIntervalSince(prefsRead) > 60, let p: JSONValue = try? await seat.client.get("preferences"), app.holds(seat) {
             prefsRead = .now
             retentionDays = p["archiveRetentionDays"]?.int ?? p["preferences"]?["archiveRetentionDays"]?.int
         }

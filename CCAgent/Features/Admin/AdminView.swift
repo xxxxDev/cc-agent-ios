@@ -100,14 +100,14 @@ struct AdminView: View {
                 SubagentSheet(title: L.t("子代理模型與 Effort", "Subagent model and effort"),
                               text: L.t("完整權限的 Claude agent 啟動的子代理用這裡的模型和 Effort；個別 agent 可以在 Agent Profile 另外設定。改了要等 agent 重新啟動才生效。", "Subagents of full-access Claude agents use this model and effort; an agent can set its own in Agent Profile. Applies when an agent next starts."),
                               value: subagents, models: ClaudeModels(app.adminPrefs).admin) { next in
-                    let r = try await save(["subagents": next ?? [:]])
-                    offerApply(L.t("子代理模型與 Effort", "Subagent model and effort"), r?["subagentPending"], "preferences/subagents-apply")
+                    let asked = app.askSettings()
+                    guard let r = try await save(["subagents": next ?? [:]], asked: asked) else { return }
+                    offerApply(L.t("子代理模型與 Effort", "Subagent model and effort"), r["subagentPending"], "preferences/subagents-apply", asked)
                 }
             }
             .sheet(isPresented: $wrapUpSheet) {
                 WrapUpTextSheet(text: wrapUp["text"]?.string ?? "") { text in
-                    _ = try await save(["wrapUp": ["text": text]])
-                    await load()
+                    if try await save(["wrapUp": ["text": text]]) != nil { await load() }
                 }
             }
         }
@@ -208,7 +208,8 @@ struct AdminView: View {
             if p["agentAvatars"] != nil {
                 SRow(icon: "person_crop_square", title: L.t("Agent 頭像", "Agent pictures"), after: app.agentAvatars ? L.t("顯示", "Show") : L.t("不顯示", "Hide")) { at in
                     choose(at, [("show", L.t("顯示", "Show")), ("hide", L.t("不顯示", "Hide"))], app.agentAvatars ? "show" : "hide") { v in
-                        if (v == "show") != app.agentAvatars { Task { await saveSimple(["agentAvatars": v == "show"]) } }
+                        let on = v == "show"
+                        Task { await saveSimple(["agentAvatars": on], unless: { app.agentAvatars == on }) }
                     }
                 }
                 .accessibilityIdentifier("admin.agentAvatars")
@@ -259,9 +260,10 @@ struct AdminView: View {
     // MARK: loading and saving
 
     private func load() async {
-        do { app.adminPrefs = try await app.client.get("preferences", as: JSONValue.self); app.adminPrefsLoaded = true; takeTabs(p) }
-        catch { if !app.adminPrefsLoaded { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) } }
-        await app.loadAdminCounts()
+        let asked = app.askSettings()
+        do { app.takePrefs(try await asked.seat.client.get("preferences", as: JSONValue.self), asked: asked) }
+        catch { if app.holds(asked), !app.adminPrefsLoaded { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) } }
+        if app.holds(asked) { await app.loadAdminCounts() }
     }
 
     // MARK: 蓋上螢幕不睡眠
@@ -287,8 +289,6 @@ struct AdminView: View {
         return L.t("開著時蓋上螢幕，電腦、網路和 agent 都照常運作；放進背包會發燙、耗電，用完記得關。", "On, the Mac, its network and the agents keep running with the lid closed; in a bag it gets hot and drains the battery, so turn it off afterwards.") + " " + now
     }
 
-    private func takeTabs(_ v: JSONValue) { app.takeTabs(groups: v["groupsTab"]?.bool, admin: v["adminTab"]?.bool, avatars: v["agentAvatars"]?.bool) }
-
     /// Group chats, or the admin's pages, as a tab of their own, for every admin.
     private func saveTab(_ key: String, _ on: Bool) async {
         do {
@@ -296,31 +296,43 @@ struct AdminView: View {
             // does another bar (the sixth tab coming or going).
             let at = offset
             app.adminScroll = at
-            try await save([key: on])
+            try await save([key: on], unless: { (key == "groupsTab" ? app.groupsTab : app.adminTab) == on })
             try? await Task.sleep(for: .seconds(1))
             if app.adminScroll == at { app.adminScroll = nil }  // not the next switch's
         } catch { app.adminScroll = nil; confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
     }
 
-    /// PATCH /preferences; the reply is the whole set again.
+    /// PATCH /preferences; the reply is the whole set again. Nil, with nothing taken, said or
+    /// thrown: another server or another person meanwhile (`asked` is where it began), or the
+    /// save before it had already left things so (`unless`).
     @discardableResult
-    private func save(_ patch: [String: Any], quiet: Bool = false) async throws -> JSONValue? {
-        let r: JSONValue = try await app.client.call("PATCH", "preferences", json: JSONBody(patch))
-        if r.object != nil, r["compactThreshold"] != nil || r["handoff"] != nil { app.adminPrefs = r; takeTabs(r) } else { await load() }
-        if patch["terminalTheme"] != nil { app.terminalThemeTick &+= 1 }
-        if !quiet { app.say(L.t("設定已儲存。", "Settings saved.")) }
-        return r
+    private func save(_ patch: [String: Any], asked: AppState.Asked? = nil, quiet: Bool = false, unless there: () -> Bool = { false }) async throws -> JSONValue? {
+        let asked = asked ?? app.askSettings()
+        do {
+            return try await app.settingsTurn {
+                guard app.holds(asked), !there() else { return nil }
+                let r: JSONValue = try await asked.seat.client.call("PATCH", "preferences", json: JSONBody(patch), still: app.still(asked))
+                guard app.holds(asked) else { return nil }
+                if r.object != nil, r["compactThreshold"] != nil || r["handoff"] != nil { app.takePrefs(r) } else {
+                    await load()
+                    guard app.holds(asked) else { return nil }
+                }
+                if patch["terminalTheme"] != nil { app.terminalThemeTick &+= 1 }
+                if !quiet { app.say(L.t("設定已儲存。", "Settings saved.")) }
+                return r
+            }
+        } catch { if app.holds(asked) { throw error }; return nil }
     }
 
-    private func saveSimple(_ patch: [String: Any]) async {
-        do { try await save(patch) } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
+    private func saveSimple(_ patch: [String: Any], asked: AppState.Asked? = nil, unless there: () -> Bool = { false }) async {
+        do { try await save(patch, asked: asked, unless: there) } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
     }
 
     private func saveShellTabs(_ on: Bool) async {
         do {
-            let r = try await save(["shellTabs": on], quiet: true)
+            guard let r = try await save(["shellTabs": on], quiet: true) else { return }
             // A warning in place of the saved words.
-            if let w = r?["shellTabsWarning"]?.string { confirm = ConfirmRequest(title: "CC Agent", text: hostMessage(w)) } else { app.say(L.t("設定已儲存。", "Settings saved.")) }
+            if let w = r["shellTabsWarning"]?.string { confirm = ConfirmRequest(title: "CC Agent", text: hostMessage(w)) } else { app.say(L.t("設定已儲存。", "Settings saved.")) }
         } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
     }
 
@@ -328,8 +340,9 @@ struct AdminView: View {
         let next: Int? = v == "default" ? nil : Int(v)
         guard next != autoCompact else { return }
         do {
-            let r = try await save(["autoCompact": next.map { $0 as Any } ?? NSNull()])
-            offerApply(L.t("自動壓縮時機", "Auto-compact timing"), r?["autoCompactPending"], "preferences/auto-compact-apply")
+            let asked = app.askSettings()
+            guard let r = try await save(["autoCompact": next.map { $0 as Any } ?? NSNull()], asked: asked) else { return }
+            offerApply(L.t("自動壓縮時機", "Auto-compact timing"), r["autoCompactPending"], "preferences/auto-compact-apply", asked)
         } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
     }
 
@@ -337,40 +350,45 @@ struct AdminView: View {
     private func saveRetention(_ v: String) async {
         let days: Int? = v == "never" ? nil : Int(v)
         guard days != archiveDays else { return }
+        // The days are for the server they were picked on.
+        let asked = app.askSettings()
         if let days {
             struct R: Decodable { @Lenient var agents: [JSONValue]? }
             // Not known which would go: nothing is saved (AdminPage.vue saveRetention).
             let deleted: [JSONValue]
-            do { deleted = try await app.client.get("archived-agents", as: R.self).agents ?? [] }
-            catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)); return }
+            do { deleted = try await asked.seat.client.get("archived-agents", as: R.self).agents ?? [] }
+            catch { if app.holds(asked) { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }; return }
+            guard app.holds(asked) else { return }
             let cut = Date().addingTimeInterval(-Double(days) * 86400)
             let due = deleted.filter { $0["keep"]?.bool != true && (ISO.date($0["archivedAt"]?.string) ?? .distantFuture) <= cut }
             if !due.isEmpty {
                 confirm = ConfirmRequest(title: Self.retentionLabel(days), text: due.compactMap { $0["title"]?.string }.joined(separator: "、") + "\n" + L.t("這些已刪除的 Agent 超過天數，6 小時內會被永久刪除，在平台上建立的連 session 一起清掉。", "These deleted agents are past that and will be purged within six hours, sessions included for those made here."), action: L.t("好", "OK")) {
-                    Task { await saveSimple(["archiveRetentionDays": days]) }
+                    Task { await saveSimple(["archiveRetentionDays": days], asked: asked) }
                 }
                 return
             }
         }
-        await saveSimple(["archiveRetentionDays": days.map { $0 as Any } ?? NSNull()])
+        await saveSimple(["archiveRetentionDays": days.map { $0 as Any } ?? NSNull()], asked: asked)
     }
 
     /// The running agents that take a setting only when they start again: listed, and
     /// restarted only on 現在套用.
-    private func offerApply(_ title: String, _ pending: JSONValue?, _ endpoint: String) {
+    private func offerApply(_ title: String, _ pending: JSONValue?, _ endpoint: String, _ asked: AppState.Asked) {
         let list = pending?.array ?? []
         guard !list.isEmpty else { return }
         let names = list.map { ($0["title"]?.string ?? "") + ($0["busy"]?.bool == true ? L.t("（工作中）", " (working)") : "") }.joined(separator: "、")
         let ids = list.compactMap { $0["id"]?.string }
         Task {
             try? await Task.sleep(for: .milliseconds(350))
+            guard app.holds(asked) else { return }
             confirm = ConfirmRequest(title: title, text: "\(list.count) " + L.t("個 agent 要重新啟動才會套用：", "running agents take it when they start again: ") + names + "\n\n" + L.t("現在套用：閒著的馬上重新啟動，工作中的等這次回覆結束；稍後：各自下次啟動時套用。", "Apply now: idle ones start again at once, working ones once their reply ends. Later: each at its next start."), choices: [
                 ConfirmChoice(label: L.t("稍後", "Later"), cancel: true) {},
                 ConfirmChoice(label: L.t("現在套用", "Apply now")) { Task {
                     do {
-                        let n: JSONValue = try await app.client.call("POST", endpoint, json: JSONBody(["ids": ids]))
+                        let n: JSONValue = try await asked.seat.client.call("POST", endpoint, json: JSONBody(["ids": ids]), still: app.still(asked))
+                        guard app.holds(asked) else { return }
                         app.say(L.t("已套用：", "Applied: ") + L.t("已重新啟動 ", "restarted ") + String(n["now"]?.int ?? 0) + "、" + L.t("回覆結束後 ", "after the reply ") + String(n["after-reply"]?.int ?? 0))
-                    } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
+                    } catch { if app.holds(asked) { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) } }
                 } },
             ])
         }
@@ -410,7 +428,8 @@ struct AdminUsage: View {
     }
     private func load(fresh: Bool) async {
         let q: [String: String?] = fresh ? ["fresh": "1"] : [:]
-        if let c = try? await app.client.get("claude-usage", query: q, as: JSONValue.self) { app.adminUsage = c }
+        let asked = app.seat
+        if let c = try? await asked.client.get("claude-usage", query: q, as: JSONValue.self), app.holds(asked) { app.adminUsage = c }
     }
     // Each limit its own list row, the source's logo in the icon column (UsageMeters.vue list):
     // a 12 label and 已用 n% over a 6 bar, the reset time in 11 under it.

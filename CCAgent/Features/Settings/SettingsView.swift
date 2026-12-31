@@ -138,7 +138,10 @@ struct SettingsView: View {
     @Environment(\.tabOnScreen) private var tabOnScreen
 
     private func loadSort() async {
-        if let p: AgentListPrefs = try? await app.client.get("agent-list") { autoSort = p.autoSort ?? false; sortLoaded = true; app.takeTabs(groups: p.groupsTab, admin: p.adminTab, avatars: p.agentAvatars) }
+        let asked = app.askSettings()
+        guard let p: AgentListPrefs = try? await asked.seat.client.get("agent-list"), app.holds(asked) else { return }
+        autoSort = p.autoSort ?? false; sortLoaded = true
+        app.takeTabs(groups: p.groupsTab, admin: p.adminTab, avatars: p.agentAvatars, asked: asked)
     }
 
     private func saveAutoSort(_ on: Bool) async {
