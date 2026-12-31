@@ -139,7 +139,7 @@ struct SettingsView: View {
 
     private func loadSort() async {
         let asked = app.askSettings()
-        guard let p: AgentListPrefs = try? await asked.seat.client.get("agent-list"), app.holds(asked) else { return }
+        guard let p: AgentListPrefs = try? await asked.seat.client.call("GET", "agent-list", still: app.still(asked)), app.holds(asked) else { return }
         autoSort = p.autoSort ?? false; sortLoaded = true
         app.takeTabs(groups: p.groupsTab, admin: p.adminTab, avatars: p.agentAvatars, asked: asked)
     }
@@ -162,17 +162,22 @@ struct SettingsView: View {
         } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
     }
 
+    /// The name is for the account it was opened on: another server, person or sign-in meanwhile,
+    /// and it is not sent, and an answer on its way changes and says nothing.
     private func editName() {
+        let mine = app.thisSignIn
         prompt = PromptRequest(title: L.t("顯示名稱", "Display Name"), value: app.user?.name ?? "") { value in
             let name = value.trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty else { return }
             Task {
                 do {
                     struct R: Decodable { let user: User? }
-                    let r: R = try await app.client.call("PUT", "auth/me", json: ["name": name])
-                    if let u = r.user { app.user = u } else { app.user?.name = name }
+                    let r: R = try await mine.seat.client.call("PUT", "auth/me", json: ["name": name], still: app.still(mine))
+                    // Only the name is taken from the answer, never who is signed in or their role.
+                    guard app.holds(mine), r.user == nil || r.user?.id == mine.seat.user else { return }
+                    app.user?.name = r.user?.name ?? name
                     app.say(L.t("設定已儲存。", "Settings saved."))
-                } catch { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) }
+                } catch { if app.holds(mine) { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) } }
             }
         }
     }

@@ -261,7 +261,7 @@ struct AdminView: View {
 
     private func load() async {
         let asked = app.askSettings()
-        do { app.takePrefs(try await asked.seat.client.get("preferences", as: JSONValue.self), asked: asked) }
+        do { app.takePrefs(try await asked.seat.client.call("GET", "preferences", still: app.still(asked)), asked: asked) }
         catch { if app.holds(asked), !app.adminPrefsLoaded { confirm = ConfirmRequest(title: "CC Agent", text: errorText(error)) } }
         if app.holds(asked) { await app.loadAdminCounts() }
     }
@@ -428,8 +428,8 @@ struct AdminUsage: View {
     }
     private func load(fresh: Bool) async {
         let q: [String: String?] = fresh ? ["fresh": "1"] : [:]
-        let asked = app.seat
-        if let c = try? await asked.client.get("claude-usage", query: q, as: JSONValue.self), app.holds(asked) { app.adminUsage = c }
+        let asked = app.thisSignIn
+        if let c = try? await asked.seat.client.call("GET", "claude-usage", query: q, still: app.still(asked)), app.holds(asked) { app.adminUsage = c }
     }
     // Each limit its own list row, the source's logo in the icon column (UsageMeters.vue list):
     // a 12 label and 已用 n% over a 6 bar, the reset time in 11 under it.

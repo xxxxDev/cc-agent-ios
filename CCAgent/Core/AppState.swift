@@ -84,6 +84,9 @@ final class AppState {
     /// among the others. Its answer counts only for that server and that person.
     struct Asked { let seat: Seat; fileprivate let people: Int, n: Int }
     func askSettings() -> Asked { asks += 1; return Asked(seat: seat, people: people, n: asks) }
+    /// The same for what is no question about the settings: which sign-in it belongs to, the same
+    /// person signed in again being another. It has no place among the asks: takes refuses it.
+    var thisSignIn: Asked { Asked(seat: seat, people: people, n: 0) }
     func holds(_ a: Asked) -> Bool { a.people == people && holds(a.seat) }
     func still(_ a: Asked) -> APIClient.Still { { self.holds(a) } }
     @ObservationIgnored private var asks = 0
@@ -145,10 +148,13 @@ final class AppState {
     var adminWaiting: Int { openReports + openDiagnostics }
     func loadAdminCounts() async {
         guard user?.isAdmin == true else { return }
-        let asked = seat
+        let asked = thisSignIn
         struct R: Decodable { @Lenient var reports: [JSONValue]? }
         func open(_ r: R?) -> Int? { r.map { ($0.reports ?? []).filter { $0["status"]?.string == "open" }.count } }
-        let a = open(try? await asked.client.get("access-reports")), b = open(try? await asked.client.get("diagnostic-reports"))
+        func read(_ path: String) async -> Int? { open(try? await asked.seat.client.call("GET", path, still: still(asked))) }
+        let a = await read("access-reports")
+        guard holds(asked) else { return }
+        let b = await read("diagnostic-reports")
         guard holds(asked) else { return }
         if let a { openReports = a }
         if let b { openDiagnostics = b }

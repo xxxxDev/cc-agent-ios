@@ -120,11 +120,12 @@ final class AgentListModel {
     func load(_ app: AppState) async {
         let order = orderSaves
         let asked = Date()
-        // Read of one server for one person; another meanwhile, and nothing of it is shown.
-        let seat = app.seat
+        // Read of one server in one sign-in; another meanwhile, the same person's too, and nothing
+        // of it is shown and nothing more is asked.
+        let mine = app.thisSignIn, client = mine.seat.client
         do {
-            var r: ConversationsReply = try await seat.client.get("conversations")
-            guard app.holds(seat) else { return }
+            var r: ConversationsReply = try await client.call("GET", "conversations", still: app.still(mine))
+            guard app.holds(mine) else { return }
             r.conversations = r.conversations?.map { c in
                 var c = c
                 if (c.unread ?? 0) > 0, let at = readAt[c.id], at >= asked { c.unread = 0 }
@@ -141,12 +142,12 @@ final class AgentListModel {
             error = nil
             loaded = true
         } catch {
-            guard app.holds(seat) else { return }
+            guard app.holds(mine) else { return }
             if let e = error as? APIError, e.isSignedOut { app.sessionEnded() }
             else { self.error = (error as? APIError)?.message ?? error.localizedDescription }
         }
         let look = app.askSettings()
-        let p: AgentListPrefs? = try? await seat.client.get("agent-list")
+        let p: AgentListPrefs? = try? await client.call("GET", "agent-list", still: app.still(look))
         guard app.holds(look) else { return }
         if let p, !orderBusy, order == orderSaves {
             prefs = p
@@ -155,7 +156,7 @@ final class AgentListModel {
         }
         app.unreadTotal = unreadTotal
         // How long a deleted agent is kept; at most once a minute.
-        if app.user?.isAdmin == true, Date.now.timeIntervalSince(prefsRead) > 60, let p: JSONValue = try? await seat.client.get("preferences"), app.holds(seat) {
+        if app.user?.isAdmin == true, Date.now.timeIntervalSince(prefsRead) > 60, let p: JSONValue = try? await client.call("GET", "preferences", still: app.still(mine)), app.holds(mine) {
             prefsRead = .now
             retentionDays = p["archiveRetentionDays"]?.int ?? p["preferences"]?["archiveRetentionDays"]?.int
         }
