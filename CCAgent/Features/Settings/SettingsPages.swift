@@ -786,7 +786,7 @@ struct TwoStepView: View {
             else if let setup { setupView(setup) }
             else if status != nil { offView }
         }
-        .task { await load() }
+        .task { await load(app.thisSignIn) }
         .confirmDialog($confirm)
     }
 
@@ -817,11 +817,11 @@ struct TwoStepView: View {
         SPFormCard {
             SPFormField(label: passwordLabel, text: $password, secure: true, content: .password)
             SPFormDivider()
-            SPFormField(label: codeLabel, text: $code, content: .oneTimeCode, submit: { Task { await turnOff() } })
+            SPFormField(label: codeLabel, text: $code, content: .oneTimeCode, submit: { turnOff() })
         }
         .padding(.top, -25)
         errorBlock
-        SPBigButton(title: L.t("關閉兩步驟驗證", "Turn off two-step sign-in"), fill: false, tint: Color(hex: 0xFF453A), disabled: busy || password.isEmpty || code.isEmpty) { Task { await turnOff() } }
+        SPBigButton(title: L.t("關閉兩步驟驗證", "Turn off two-step sign-in"), fill: false, tint: Color(hex: 0xFF453A), disabled: busy || password.isEmpty || code.isEmpty) { turnOff() }
             .padding(.top, 35)
             .accessibilityIdentifier("twostep.off")
     }
@@ -856,10 +856,10 @@ struct TwoStepView: View {
         .multilineTextAlignment(.center).frame(maxWidth: .infinity)
         .padding(.horizontal, DP.hInset).padding(.top, 20)
         SPFormCard {
-            SPFormField(label: L.t("驗證碼", "Code"), text: $code, content: .oneTimeCode, keyboard: .numberPad, maxLength: 7, submit: { Task { await turnOn() } })
+            SPFormField(label: L.t("驗證碼", "Code"), text: $code, content: .oneTimeCode, keyboard: .numberPad, maxLength: 7, submit: { turnOn() })
         }
         errorBlock
-        SPBigButton(title: L.t("開啟兩步驟驗證", "Turn on two-step sign-in"), disabled: busy || code.isEmpty) { Task { await turnOn() } }
+        SPBigButton(title: L.t("開啟兩步驟驗證", "Turn on two-step sign-in"), disabled: busy || code.isEmpty) { turnOn() }
             .padding(.top, 35)
             .accessibilityIdentifier("twostep.enable")
     }
@@ -867,10 +867,10 @@ struct TwoStepView: View {
     @ViewBuilder private var offView: some View {
         SPBlockText(text: L.t("開啟後，用密碼登入時還要輸入驗證器 App 的 6 位數驗證碼，密碼外洩也無法登入。掃碼登入不受影響。先輸入密碼開始設定。", "Once on, signing in with a password also asks for the 6-digit code from your authenticator app, so a leaked password alone does not sign anyone in. QR sign-in is not affected. Enter your password to start."), top: 30)
         SPFormCard {
-            SPFormField(label: passwordLabel, text: $password, secure: true, content: .password, submit: { Task { await start() } })
+            SPFormField(label: passwordLabel, text: $password, secure: true, content: .password, submit: { start() })
         }
         errorBlock
-        SPBigButton(title: L.t("開始設定", "Start"), disabled: busy || password.isEmpty) { Task { await start() } }
+        SPBigButton(title: L.t("開始設定", "Start"), disabled: busy || password.isEmpty) { start() }
             .padding(.top, 35)
             .accessibilityIdentifier("twostep.start")
     }
@@ -897,56 +897,71 @@ struct TwoStepView: View {
         return e.message
     }
 
-    private func load() async {
-        do { status = try await app.client.get("auth/two-step") }
-        catch { confirm = ConfirmRequest(title: productName, text: errorText(error)) }
+    /// All of what follows belongs to the sign-in it began in (`mine`): another server, person or
+    /// sign-in meanwhile, and nothing more of it is sent, taken or said.
+    private func load(_ mine: AppState.Asked) async {
+        do {
+            let s: TwoStepStatus = try await mine.seat.client.call("GET", "auth/two-step", still: app.still(mine))
+            if app.holds(mine) { status = s }
+        } catch { if app.holds(mine) { confirm = ConfirmRequest(title: productName, text: errorText(error)) } }
     }
 
-    /// The signed-in user again, so twoStep is right everywhere (GET /auth/me → {user}).
-    private func refreshUser() async {
+    /// Whether two-step is on, as the server has it now, for the other pages (GET /auth/me → {user}).
+    /// Only that is taken from the answer, never who is signed in or their role.
+    private func refreshUser(_ mine: AppState.Asked) async {
         struct Reply: Decodable { let user: User? }
-        if let r: Reply = try? await app.client.get("auth/me"), let u = r.user { app.user = u }
+        let r: Reply? = try? await mine.seat.client.call("GET", "auth/me", still: app.still(mine))
+        guard app.holds(mine), let u = r?.user, u.id == mine.seat.user, let on = u.twoStep else { return }
+        app.user?.twoStep = on
     }
 
-    private func run(_ work: () async throws -> Void) async {
+    /// The sign-in is the one of the press, not of when the work gets its turn.
+    private func run(_ work: @escaping (AppState.Asked) async throws -> Void) {
         guard !busy else { return }
+        let mine = app.thisSignIn
         busy = true; message = ""
-        defer { busy = false }
-        do { try await work() } catch {
-            message = problem(error)
-            if (error as? APIError)?.code == "SETUP_GONE" { setup = nil }
+        Task {
+            defer { busy = false }
+            do { try await work(mine) } catch {
+                guard app.holds(mine) else { return }
+                message = problem(error)
+                if (error as? APIError)?.code == "SETUP_GONE" { setup = nil }
+            }
         }
     }
 
-    private func start() async {
+    private func start() {
         guard !password.isEmpty else { return }
-        await run {
-            setup = try await app.client.call("POST", "auth/two-step/setup", json: ["password": password])
-            password = ""; code = ""
+        run { mine in
+            let s: TwoStepSetup = try await mine.seat.client.call("POST", "auth/two-step/setup", json: ["password": password], still: app.still(mine))
+            guard app.holds(mine) else { return }
+            setup = s; password = ""; code = ""
         }
     }
 
-    private func turnOn() async {
+    private func turnOn() {
         guard !code.isEmpty else { return }
-        await run {
+        run { mine in
             struct Reply: Decodable { let recoveryCodes: [String]? }
-            let r: Reply = try await app.client.call("POST", "auth/two-step/enable", json: ["code": code])
+            let r: Reply = try await mine.seat.client.call("POST", "auth/two-step/enable", json: ["code": code], still: app.still(mine))
+            guard app.holds(mine) else { return }
             codes = r.recoveryCodes ?? []; setup = nil; code = ""
             app.user?.twoStep = true
-            await refreshUser()
-            await load()
+            await refreshUser(mine)
+            await load(mine)
         }
     }
 
-    private func turnOff() async {
+    private func turnOff() {
         guard !password.isEmpty, !code.isEmpty else { return }
-        await run {
-            try await app.client.call("POST", "auth/two-step/disable", json: ["password": password, "code": code])
+        run { mine in
+            try await mine.seat.client.call("POST", "auth/two-step/disable", json: ["password": password, "code": code], still: app.still(mine))
+            guard app.holds(mine) else { return }
             password = ""; code = ""
             app.user?.twoStep = false
-            await refreshUser()
-            await load()
-            app.say(L.t("兩步驟驗證已關閉", "Two-step sign-in is off"))
+            await refreshUser(mine)
+            await load(mine)
+            if app.holds(mine) { app.say(L.t("兩步驟驗證已關閉", "Two-step sign-in is off")) }
         }
     }
 }
