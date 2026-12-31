@@ -189,7 +189,14 @@ final class SftpModel {
         }
     }
     var prompt: PromptRequest?
-    var share: SftpShareFile?
+    /// The file offered now. One that comes while it is waits in `offers`: it takes nothing from
+    /// the sheet that is up, and is offered once that has gone.
+    private(set) var share: SftpShareFile?
+    @ObservationIgnored private var offers: [SftpShareFile] = []
+    /// The sheet is on the screen, or on its way off it (said by the view).
+    @ObservationIgnored private var sheetUp = false
+    /// The page was taken away: no file is offered any more, and none is kept to be.
+    @ObservationIgnored private var ended = false
     @ObservationIgnored private var watching: Set<String> = []
     @ObservationIgnored private var taking: Set<String> = []
     @ObservationIgnored private var poll: Task<Void, Never>?
@@ -229,9 +236,11 @@ final class SftpModel {
         // Another machine or server: work begun on the one before sends nothing more and says
         // nothing here. The same one shown again keeps its uploads going.
         // Files fetched on it and not yet taken stay to be taken when the same one is shown again.
-        if hostId != self.hostId || client !== self.client { era += 1; taking = [] }
+        // Files of the one before still offered to be shared, or waiting to be, are taken back,
+        // and their copies go.
+        if hostId != self.hostId || client !== self.client { era += 1; taking = []; dropShares() }
         dropAsks()
-        active = true
+        active = true; ended = false
         self.client = client; self.hostId = hostId; self.hostName = hostName
         poll?.cancel(); watching = []
         local = SftpPane(); remote = SftpPane(); transfers = []
@@ -239,11 +248,15 @@ final class SftpModel {
         Task { await load(.local, at: "~", bound: b) }
         if !solo { Task { await load(.remote, at: "", bound: b) } }
         Task { await refreshTransfers(bound: b) }
+        offerNext()
     }
     /// The view gone: open questions are No and none is asked after (a conflict met later ends its
     /// transfer as cancelled); work that needs no answer goes on to the machine it was for.
-    func stop() { active = false; poll?.cancel(); poll = nil; dropAsks() }
-    isolated deinit { release() }
+    func stop() { active = false; sheetUp = false; poll?.cancel(); poll = nil; dropAsks() }
+    /// The page taken away (signed out elsewhere, closed): no copy stays behind, one that comes
+    /// after neither. What goes to a machine goes on.
+    func end() { stop(); ended = true; taking = []; dropShares() }
+    isolated deinit { dropShares(); release() }
     /// The view closing lets the server sign out of the machine it showed when nothing else uses
     /// that connection, so its light goes grey at once (HostSftp.vue release, hostTerminal.js).
     private func release() {
@@ -646,7 +659,7 @@ final class SftpModel {
     /// Not begun once another machine or server is shown; one finished after that is let go of
     /// rather than offered on the new one's page.
     private func toDevice(_ path: String, query: [String: String], name: String, on given: APIClient?, from: Int) async {
-        guard from == era, let client = given else { return }
+        guard from == era, !ended, let client = given else { return }
         let id = "device-" + UUID().uuidString
         var j = SftpTransfer(id: id, direction: "download", name: name, percent: nil, fromDevice: false, toDevice: true)
         j.era = from
@@ -659,7 +672,7 @@ final class SftpModel {
                 guard all > 0 else { return }
                 Task { @MainActor in self.job(id) { $0.percent = min(99, n * 100 / all) } }
             }
-            guard from == era else {
+            guard from == era, !ended else {
                 try? FileManager.default.removeItem(at: dest.deletingLastPathComponent())
                 job(id) { $0.state = "cancelled" }
                 dropJob(id, after: 1.5)
@@ -667,7 +680,8 @@ final class SftpModel {
             }
             job(id) { $0.percent = 100; $0.state = "done" }
             dropJob(id, after: 1.5)
-            share = SftpShareFile(url: dest)
+            offers.append(SftpShareFile(url: dest))
+            offerNext()
         } catch {
             // Failed after another machine or server was shown: not said on its page; it goes.
             guard from == era else { job(id) { $0.state = "cancelled" }; dropJob(id, after: 1.5); return }
@@ -676,11 +690,26 @@ final class SftpModel {
         }
     }
 
-    /// The share sheet closed: its file's folder goes.
-    func shareClosed() {
-        if let f = share { try? FileManager.default.removeItem(at: f.url.deletingLastPathComponent()) }
+    /// The share sheet closed: its file's folder goes. `only`: the file of the sheet that says so;
+    /// one offered since stays.
+    func shareClosed(_ only: SftpShareFile? = nil) {
+        if let only, only.id != share?.id { return }
+        if let f = share { discard(f) }
         share = nil
+        offerNext()
     }
+    func sheetShown() { sheetUp = true }
+    /// Off the screen: the next one waiting is offered.
+    func sheetGone() { sheetUp = false; offerNext() }
+    private func offerNext() {
+        guard share == nil, !sheetUp, !offers.isEmpty else { return }
+        share = offers.removeFirst()
+    }
+    private func dropShares() {
+        for f in offers + (share.map { [$0] } ?? []) { discard(f) }
+        offers = []; share = nil
+    }
+    private func discard(_ f: SftpShareFile) { try? FileManager.default.removeItem(at: f.url.deletingLastPathComponent()) }
 }
 
 // MARK: - view
@@ -720,9 +749,11 @@ struct HostSftpView: View {
         .task(id: hostId) { model.start(client: app.client, hostId: hostId, hostName: hostName) }
         .onDisappear { model.stop() }
         .onChange(of: hostName) { _, n in model.hostName = n }
-        .sheet(isPresented: Binding(get: { m.share != nil }, set: { if !$0 { model.shareClosed() } })) {
-            if let f = m.share { SftpShareSheet(url: f.url) { model.shareClosed() }.presentationDetents([.medium, .large]).ignoresSafeArea() }
+        .sheet(item: Binding(get: { m.share }, set: { [up = m.share] in if $0 == nil, let up { model.shareClosed(up) } }), onDismiss: { model.sheetGone() }) { f in
+            SftpShareSheet(url: f.url) { model.shareClosed(f) }.presentationDetents([.medium, .large]).ignoresSafeArea()
+                .onAppear { model.sheetShown() }
         }
+        .background { SftpPageEnd { model.end() } }
         .confirmDialog($m.confirm)
         .promptDialog($m.prompt)
     }
@@ -993,6 +1024,18 @@ private struct SftpShareSheet: UIViewControllerRepresentable {
         return vc
     }
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+    /// Taken away with its page (signed out elsewhere), which closes it without saying so.
+    static func dismantleUIViewController(_ vc: UIActivityViewController, coordinator: ()) { vc.completionWithItemsHandler?(nil, false, nil, nil) }
+}
+
+/// Says when the page is taken away for good (closed, signed out), not when it is only out of
+/// sight (another tab): SwiftUI may keep the model a while after either.
+private struct SftpPageEnd: UIViewRepresentable {
+    let end: () -> Void
+    func makeCoordinator() -> () -> Void { end }
+    func makeUIView(context: Context) -> UIView { UIView() }
+    func updateUIView(_ v: UIView, context: Context) {}
+    static func dismantleUIView(_ v: UIView, coordinator: () -> Void) { coordinator() }
 }
 
 /// A row dragged to the other side with a pointer (a finger's long press is the menu), and a
