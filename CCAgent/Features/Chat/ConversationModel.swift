@@ -54,7 +54,7 @@ final class ConversationModel {
         guard seenOn !== c else { return }
         if seenOn != nil || (heard != nil && heard !== c) {
             messages = []; hasOlder = false; hasNewer = false; scrollTarget = nil
-            lastSnap = nil; pageLanded = 0; error = nil; notice = nil; problem = nil
+            lastSnap = nil; pageLanded = 0; olderLanded = 0; error = nil; notice = nil; problem = nil
             commands = SlashCommands()
         }
         seenOn = c
@@ -119,6 +119,8 @@ final class ConversationModel {
     /// was on its way (after `windowMoved`) and answered after it landed is put in as one used
     /// during the page is, so a shorter one that came back later does not cut the page.
     @ObservationIgnored private var pageLanded = 0
+    /// The same when a page of older messages last went in.
+    @ObservationIgnored private var olderLanded = 0
     @ObservationIgnored private var catchUpFrom = 0
     @ObservationIgnored private var catchWaiters: [CheckedContinuation<Void, Never>] = []
     /// The server the catch-up now running reads, and which run it is: one asked for on another
@@ -224,16 +226,17 @@ final class ConversationModel {
             var page = d.messages.filter { !known.contains($0.id) }, head = first.id
             while !page.isEmpty {
                 // Another window meanwhile (a jump, back to the latest), or another server: what
-                // is left of the page is not put in.
-                guard app.serves(c), mine(c), messages.first?.id == head else { return }
-                messages.insert(contentsOf: page.suffix(Self.step), at: 0)
+                // is left of the page is not put in. Nor when the whole chat has been shown since:
+                // nothing was before its first message, so what the page has was removed.
+                guard app.serves(c), mine(c), hasOlder, messages.first?.id == head else { return }
+                messages.insert(contentsOf: page.suffix(Self.step), at: 0); olderLanded = asked
                 page.removeLast(min(Self.step, page.count))
                 head = messages[0].id
                 put = Date()
                 // The first wait is over once these are laid out, the second lets the finger in between.
                 for _ in 0..<3 where !page.isEmpty { try? await Task.sleep(for: .milliseconds(12)) }
             }
-            guard app.serves(c), mine(c), messages.first?.id == head else { return }
+            guard app.serves(c), mine(c), hasOlder, messages.first?.id == head else { return }
             hasOlder = d.hasOlder
             // Only the older end moved: a read of the newest end asked before it still counts.
             settle()
@@ -301,20 +304,30 @@ final class ConversationModel {
     /// Keep older pages the reader already loaded; replace the newest window.
     /// A message on its way stays in `pending` until it shows: reading an old window, the
     /// snapshot that has it changes nothing on screen, so the pending one stays too.
-    func apply(_ d: AgentDetail, mergeNewest: Bool) {
+    /// `crossed`: asked before an older page went in and answered after it. Where it starts with
+    /// the same message as what shows, the page brought nothing it lacks.
+    func apply(_ d: AgentDetail, mergeNewest: Bool, crossed: Bool = false) {
         detail = d
         defer { dropShownPending() }
         if hasNewer && mergeNewest { return } // reading an old window: leave it
+        if d.complete, !crossed || messages.first?.id == d.messages.first?.id {
+            // Every message of the chat: one held here from before it and not among them was
+            // removed on the server, the first ones too.
+            if messages != d.messages { messages = d.messages }
+            hasOlder = false
+            return
+        }
         if let firstNew = d.messages.first, let at = messages.firstIndex(where: { $0.id == firstNew.id }) {
             // Read again and the same: nothing is drawn again.
             if !messages[at...].elementsEqual(d.messages) { messages.replaceSubrange(at..., with: d.messages) }
-        } else if messages.isEmpty || !d.hasOlder {
+        } else if messages.isEmpty {
             messages = d.messages
             hasOlder = d.hasOlder
-        } else {
-            // The new window does not reach what we hold: start again from it.
+        } else if !d.messages.isEmpty {
+            // The new window does not reach what we hold: start again from it. It did not say it
+            // is the whole chat, so what was held is still asked for when scrolled to.
             messages = d.messages
-            hasOlder = d.hasOlder
+            hasOlder = true
         }
     }
 
@@ -324,7 +337,15 @@ final class ConversationModel {
     private func useSnapshot(_ n: Int, _ d: AgentDetail, _ app: AppState) {
         from(app.client)
         lastSnap = (n, d)
-        if n <= pageLanded && !hasNewer { detail = d; putInAtEnd(d, app) } else { apply(d, mergeNewest: true) }
+        if n <= pageLanded && !hasNewer { detail = d; putInAtEnd(d, app); return }
+        let crossed = n <= olderLanded
+        apply(d, mergeNewest: true, crossed: crossed)
+        // The whole chat, without what the older page has just brought: which of the two is the
+        // later cannot be told. The page stays, and the chat is read once more.
+        guard crossed, d.complete, !hasNewer, messages.first?.id != d.messages.first?.id else { return }
+        oweRead()
+        let c = app.client
+        Task { await runCatchUp(app, c) }
     }
 
     /// Messages sent from here that now show are no longer pending.
@@ -340,10 +361,13 @@ final class ConversationModel {
     /// which is the later cannot be told, so the chat is read once more; the page stays until then.
     private func putInAtEnd(_ d: AgentDetail, _ app: AppState) {
         let theirs = Set(d.messages.map(\.id))
-        if let first = d.messages.first, let at = messages.firstIndex(where: { $0.id == first.id }), messages[at...].elementsEqual(d.messages) { dropShownPending(); return }
-        if let first = d.messages.first, let at = messages.firstIndex(where: { $0.id == first.id }),
-           !messages[at...].contains(where: { !theirs.contains($0.id) }) {
+        // A snapshot of the whole chat meets the page at its very start.
+        let meet = d.complete ? 0 : d.messages.first.flatMap { f in messages.firstIndex { $0.id == f.id } }
+        // Shown whole, nothing is before it: an older page still on its way has nothing to add.
+        if let at = meet, messages[at...].elementsEqual(d.messages) { if d.complete { hasOlder = false }; dropShownPending(); return }
+        if let at = meet, !messages[at...].contains(where: { !theirs.contains($0.id) }) {
             messages.replaceSubrange(at..., with: d.messages)
+            if d.complete { hasOlder = false }
             dropShownPending()
             return
         }

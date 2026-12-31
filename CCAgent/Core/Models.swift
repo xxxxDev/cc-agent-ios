@@ -202,6 +202,10 @@ struct AgentDetail: Decodable, Sendable {
     var messages: [Message]
     var hasOlder: Bool
     var hasNewer: Bool
+    /// The server said there is nothing before these and nothing after them (agentStore.js
+    /// messageWindow): this is every message of the chat. Either one not said (left out, null,
+    /// not a yes or no) is not taken for it.
+    var complete: Bool
     var messageTotal: Int?
     var memory: String?
     var usage: JSONValue?
@@ -214,8 +218,11 @@ struct AgentDetail: Decodable, Sendable {
         agent = try Agent(from: decoder)
         let c = try decoder.container(keyedBy: K.self)
         messages = (try? c.decodeIfPresent([Message].self, forKey: .messages)) ?? []
-        hasOlder = (try? c.decodeIfPresent(Bool.self, forKey: .hasOlder)) ?? false
-        hasNewer = (try? c.decodeIfPresent(Bool.self, forKey: .hasNewer)) ?? false
+        let older = try? c.decodeIfPresent(Bool.self, forKey: .hasOlder)
+        let newer = try? c.decodeIfPresent(Bool.self, forKey: .hasNewer)
+        hasOlder = older ?? false
+        hasNewer = newer ?? false
+        complete = older == false && newer == false
         messageTotal = try? c.decodeIfPresent(Int.self, forKey: .messageTotal)
         memory = try? c.decodeIfPresent(String.self, forKey: .memory)
         usage = try? c.decodeIfPresent(JSONValue.self, forKey: .usage)
