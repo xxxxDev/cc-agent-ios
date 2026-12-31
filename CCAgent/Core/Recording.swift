@@ -233,6 +233,8 @@ import UIKit
             if still() { offerCopy(id) }
             return
         }
+        // Left while it was read: not even the token is asked for.
+        guard still() else { return }
         // The token a first request waits for is waited for here; looked at once more after it.
         await c.ensureCSRF()
         guard still() else { return }
