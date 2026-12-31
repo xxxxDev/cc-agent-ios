@@ -205,9 +205,49 @@ enum TerminalKeyboard {
             if let m = class_getInstanceMethod(UIResponder.self, paste) {
                 class_addMethod(made, paste, imp_implementationWithBlock(none), method_getTypeEncoding(m))
             }
+            takeWords(made, base)
             objc_registerClassPair(made)
             cls = made
         }
         if let cls { object_setClass(content, cls) }
+    }
+
+    /// ⌘V, and the edit menu's own item: words copied are read here and given to the page to paste.
+    /// Left to the web view they came empty, or not at all, now and then: the key itself is asked for
+    /// ahead of the text system, which at times took it and passed nothing on. Pictures and files,
+    /// and everything else asked of the view, go its way as before.
+    @MainActor private static func takeWords(_ made: AnyClass, _ base: AnyClass) {
+        typealias Can = @convention(c) (AnyObject, Selector, Selector, AnyObject?) -> Bool
+        typealias Paste = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+        let can = #selector(UIResponder.canPerformAction(_:withSender:)), paste = #selector(UIResponderStandardEditActions.paste(_:))
+        guard let c = class_getInstanceMethod(base, can), let p = class_getInstanceMethod(base, paste) else { return }
+        let itsCan = unsafeBitCast(method_getImplementation(c), to: Can.self), itsPaste = unsafeBitCast(method_getImplementation(p), to: Paste.self)
+        @MainActor func words() -> Bool {
+            let b = UIPasteboard.general
+            return b.hasStrings && !b.hasImages && !b.contains(pasteboardTypes: [UTType.fileURL.identifier])
+        }
+        let canNow: @convention(block) (AnyObject, Selector, AnyObject?) -> Bool = { v, a, s in
+            (a == paste && MainActor.assumeIsolated { words() }) || itsCan(v, can, a, s)
+        }
+        let pasteNow: @convention(block) (AnyObject, AnyObject?) -> Void = { v, s in
+            let taken = MainActor.assumeIsolated { () -> Bool in
+                var up = v as? UIView
+                while let x = up, !(x is WKWebView) { up = x.superview }
+                guard let web = up as? WKWebView, words(), let t = UIPasteboard.general.string, !t.isEmpty else { return false }
+                web.callAsyncJavaScript("cc.pasteWords(t)", arguments: ["t": t], in: nil, in: .page)
+                return true
+            }
+            if !taken { itsPaste(v, paste, s) }
+        }
+        class_addMethod(made, can, imp_implementationWithBlock(canNow), method_getTypeEncoding(c))
+        class_addMethod(made, paste, imp_implementationWithBlock(pasteNow), method_getTypeEncoding(p))
+        typealias Keys = @convention(c) (AnyObject, Selector) -> NSArray?
+        let keys = #selector(getter: UIResponder.keyCommands)
+        guard let k = class_getInstanceMethod(base, keys) else { return }
+        let itsKeys = unsafeBitCast(method_getImplementation(k), to: Keys.self)
+        let commandV = UIKeyCommand(input: "v", modifierFlags: .command, action: paste)
+        commandV.wantsPriorityOverSystemBehavior = true
+        let keysNow: @convention(block) (AnyObject) -> NSArray = { v in ([commandV] + ((itsKeys(v, keys) as? [UIKeyCommand]) ?? [])) as NSArray }
+        class_addMethod(made, keys, imp_implementationWithBlock(keysNow), method_getTypeEncoding(k))
     }
 }

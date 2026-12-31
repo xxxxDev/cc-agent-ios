@@ -108,11 +108,14 @@
   // Text copied from an office document also carries a picture of itself: there the text is meant.
   let takesFiles = false;
   host.addEventListener('paste', (e) => {
+    // xterm sends the words itself. Left to it, the page puts them in its hidden field too, and
+    // with an input method on (⌘V with Zhuyin) xterm sends what that field gained: twice in all.
+    e.preventDefault();
     const data = e.clipboardData, list = Array.from((data && data.files) || []);
     if (!takesFiles || !list.length) return;
     const types = Array.from(data.types || []);
     if (types.includes('text/plain') && (types.includes('text/html') || types.includes('text/rtf'))) return;
-    e.preventDefault(); e.stopPropagation();
+    e.stopPropagation();
     Promise.all(list.map((f) => new Promise((done) => {
       const rd = new FileReader();
       rd.onload = () => done({ name: f.name, data: String(rd.result).replace(/^[^,]*,/, '') });
@@ -127,6 +130,8 @@
     reset() { term.reset(); },
     // Enter goes after the paste through the same way out, so it cannot arrive first.
     paste(text, enter) { term.paste(text); if (enter) post({ type: 'input', data: '\r' }); },
+    // Words pasted by a key or the edit menu (TerminalScreen.takeWords), where the keyboard is.
+    pasteWords(text) { if (document.activeElement === field()) term.paste(text); },
     // The bytes term.paste would send for this text (line breaks as Enter, bracketed when the
     // program asked for that), handed back so the app sends them on the line it checked.
     pasteData(text) {
