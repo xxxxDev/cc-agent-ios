@@ -414,7 +414,9 @@ final class AppState {
         return try await on(c) {
             await c.ensureCSRF()
             guard c === self.client else { throw CancellationError() }
-            return try await c.call("POST", "auth/qr/start", json: username.isEmpty ? [:] : ["username": username])
+            // In a jar of its own, as pollQR asks: whatever comes with a late answer (the box long
+            // closed, someone signed in) never lands in the session in use.
+            return try await c.detached(session: nil).call("POST", "auth/qr/start", json: username.isEmpty ? [:] : ["username": username])
         }
     }
     /// approved (and signed in), incomplete (approved, but the session did not come with it: not
