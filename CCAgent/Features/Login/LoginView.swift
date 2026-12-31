@@ -328,6 +328,11 @@ struct ServerAddressSheet: View {
     @State private var text = ""
     @State private var problem: String?
     @State private var busy = false
+    /// The server in use is being left for the other: from here on there is no calling it off.
+    @State private var leaving = false
+    @State private var attempt: Attempt?
+    /// One press of 儲存, until it is called off: 取消 does, while it is on its way the sheet cannot be pulled down.
+    private final class Attempt { var live = true }
 
     static var invalidText: String { L.t("網址格式不對，請輸入像 \(ServerConfig.placeholder) 這樣的網址", "Not a valid address; enter one like \(ServerConfig.placeholder)") }
     static func text(_ p: ServerConfig.AddressProblem) -> String {
@@ -347,31 +352,43 @@ struct ServerAddressSheet: View {
                     Text(L.t("你的 CC Agent 網址。", "Your CC Agent address."))
                 }
                 if let problem { Text(problem).foregroundStyle(.red) }
+                if leaving { Text(L.t("正在離開目前的伺服器…", "Leaving the current server…")).foregroundStyle(.secondary) }
             }
             .navigationTitle(L.t("伺服器位址", "Server address"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(L.t("取消", "Cancel")) { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(L.t("取消", "Cancel")) { callOff(); dismiss() }.disabled(leaving) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L.t("儲存", "Save")) { save() }.disabled(busy)
                 }
             }
+            .interactiveDismissDisabled(busy)
             .onAppear { text = app.hasServer ? app.config.origin : "" }
+            .onDisappear { callOff() }
         }
     }
 
+    /// An answer still to come changes nothing any more. Once the old server is being left it is too late.
+    private func callOff() { if !leaving { attempt?.live = false } }
+
     /// Kept only once the server answers on it (APIClient.probe); a refused one is said, not changed.
+    /// The address in use, signed in there: nothing changes, so nothing is asked or signed in anew.
     private func save() {
         let u: URL
         switch ServerConfig.check(ServerConfig.typed(text)) {
         case .success(let url): u = url
         case .failure(let p): problem = Self.text(p); return
         }
-        busy = true; problem = nil
+        if app.phase == .signedIn, app.config.isSame(as: u) { dismiss(); return }
+        let mine = Attempt()
+        attempt = mine; busy = true; problem = nil
         Task {
-            defer { busy = false }
-            do { try await APIClient.probe(ServerConfig(baseURL: u)); await app.setServer(u); dismiss() }
-            catch { problem = errorText(error) }
+            do { try await APIClient.probe(ServerConfig(baseURL: u)) }
+            catch { if mine.live { busy = false; problem = errorText(error) }; return }
+            guard mine.live else { return }
+            leaving = true
+            await app.setServer(u)
+            dismiss()
         }
     }
 }

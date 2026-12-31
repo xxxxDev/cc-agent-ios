@@ -63,6 +63,9 @@ struct ServerConfig: Sendable, Equatable {
         Self.normalized(baseURL.absoluteString)?.absoluteString ?? baseURL.absoluteString
     }
 
+    /// The same server, however its address was written: both are kept as `check` writes them.
+    func isSame(as url: URL) -> Bool { ServerConfig(baseURL: url).origin == origin }
+
     var webSocketBase: URL {
         var c = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
         c.scheme = baseURL.scheme == "http" ? "ws" : "wss"
