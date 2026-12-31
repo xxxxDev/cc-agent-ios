@@ -248,6 +248,7 @@ struct AgentListPrefs: Codable, Sendable {
     @Lenient var autoSort: Bool?
     @Lenient var groupsTab: Bool?
     @Lenient var adminTab: Bool?
+    @Lenient var agentAvatars: Bool?
     @Lenient var groups: [ListGroup]?
     @Lenient var pins: [String]?
     @Lenient var phoneNavOrder: [String]?

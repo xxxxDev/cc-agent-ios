@@ -327,9 +327,11 @@ struct GroupRoomView: View {
 
     private func quoteOf(_ m: Message) -> QuoteItem {
         let b = bubbles.first { $0.id == m.id } ?? m
-        let avatar: String? = b.role == "assistant" ? (b.speaker?["avatar"]?.string ?? "") : nil
+        // Without the pictures it names who said it.
+        let avatar: String? = app.agentAvatars && b.role == "assistant" ? (b.speaker?["avatar"]?.string ?? "") : nil
         let text = (b.text ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
-        let who = b.role == "user" ? L.t("你", "You") : ""
+        // One's own words are quoted without a name (MessageList.vue quoteWho).
+        let who = b.role == "assistant" && avatar == nil ? (b.speaker?["label"]?.string ?? "") : ""
         return QuoteItem(id: b.id, who: who, avatar: avatar, text: text)
     }
 

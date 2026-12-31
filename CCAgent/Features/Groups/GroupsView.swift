@@ -252,6 +252,7 @@ struct GroupFormTarget: Identifiable { let id = UUID(); let group: ChatGroup? }
 struct GroupCard: View {
     let group: ChatGroup
     var editMode = false
+    @Environment(AppState.self) private var app
 
     private var members: [GroupMember] { group.members ?? [] }
     private var lead: GroupMember? { members.first { $0.id == group.lead } ?? members.first }
@@ -259,16 +260,18 @@ struct GroupCard: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            AvatarView(path: lead?.avatar, size: 45, look: .tile(0.76))
-                .overlay(alignment: .bottomTrailing) {
-                    Text("\(members.count)")
-                        .font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                        .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
-                        .background(Capsule().fill(Color(hex: 0x3A3A3C)))
-                        .overlay(Capsule().stroke(DP.cardSolid, lineWidth: 2))
-                        .offset(x: 6, y: 5)
-                        .accessibilityLabel("\(members.count) " + L.t("位成員", "members"))
-                }
+            if app.agentAvatars {
+                AvatarView(path: lead?.avatar, size: 45, look: .tile(0.76))
+                    .overlay(alignment: .bottomTrailing) {
+                        Text("\(members.count)")
+                            .font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                            .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
+                            .background(Capsule().fill(Color(hex: 0x3A3A3C)))
+                            .overlay(Capsule().stroke(DP.cardSolid, lineWidth: 2))
+                            .offset(x: 6, y: 5)
+                            .accessibilityLabel("\(members.count) " + L.t("位成員", "members"))
+                    }
+            }
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     HStack(spacing: 6) {

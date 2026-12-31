@@ -141,7 +141,7 @@ final class AgentListModel {
         catch { self.error = (error as? APIError)?.message ?? error.localizedDescription }
         if let p: AgentListPrefs = try? await app.client.get("agent-list"), !orderBusy, order == orderSaves {
             prefs = p
-            app.takeTabs(groups: p.groupsTab, admin: p.adminTab)
+            app.takeTabs(groups: p.groupsTab, admin: p.adminTab, avatars: p.agentAvatars)
             if let n = p.uploadMaxBytes, n > 0 { app.uploadMaxBytes = n }
         }
         app.unreadTotal = unreadTotal

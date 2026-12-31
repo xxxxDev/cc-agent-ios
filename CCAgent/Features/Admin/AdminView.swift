@@ -204,6 +204,15 @@ struct AdminView: View {
             SToggleRow(icon: "person_3", title: L.t("群聊獨立選項頁", "Group chats in their own tab"), isOn: app.groupsTab) { v in Task { await saveTab("groupsTab", v) } }
             SToggleRow(icon: "shield_lefthalf_fill", title: L.t("管理獨立選項頁", "Admin in its own tab"), isOn: app.adminTab) { v in Task { await saveTab("adminTab", v) } }
             SRow(icon: "rectangle_3_offgrid", title: L.t("對話頁按鈕", "Conversation buttons"), footer: L.t("按鈕的順序、要不要顯示，手機右上要顯示幾個", "The buttons' order, which ones show, and how many a phone shows at the top right"), chevron: true) { _ in path.append(AdminRoute.navButtons) }
+            // The agents' pictures, shown or not; a server without the setting has no row for it.
+            if p["agentAvatars"] != nil {
+                SRow(icon: "person_crop_square", title: L.t("Agent 頭像", "Agent pictures"), after: app.agentAvatars ? L.t("顯示", "Show") : L.t("不顯示", "Hide")) { at in
+                    choose(at, [("show", L.t("顯示", "Show")), ("hide", L.t("不顯示", "Hide"))], app.agentAvatars ? "show" : "hide") { v in
+                        if (v == "show") != app.agentAvatars { Task { await saveSimple(["agentAvatars": v == "show"]) } }
+                    }
+                }
+                .accessibilityIdentifier("admin.agentAvatars")
+            }
             if terminalSwitch {
                 SRow(icon: "rectangle_on_rectangle", title: L.t("Agent 預設畫面", "Agent default view"), after: openView == "terminal" ? L.t("終端機", "Terminal") : L.t("聊天室", "Chat")) { at in
                     choose(at, [("chat", L.t("聊天室", "Chat")), ("terminal", L.t("終端機", "Terminal"))], openView) { v in Task { await saveSimple(["openView": v]) } }
@@ -278,7 +287,7 @@ struct AdminView: View {
         return L.t("開著時蓋上螢幕，電腦、網路和 agent 都照常運作；放進背包會發燙、耗電，用完記得關。", "On, the Mac, its network and the agents keep running with the lid closed; in a bag it gets hot and drains the battery, so turn it off afterwards.") + " " + now
     }
 
-    private func takeTabs(_ v: JSONValue) { app.takeTabs(groups: v["groupsTab"]?.bool, admin: v["adminTab"]?.bool) }
+    private func takeTabs(_ v: JSONValue) { app.takeTabs(groups: v["groupsTab"]?.bool, admin: v["adminTab"]?.bool, avatars: v["agentAvatars"]?.bool) }
 
     /// Group chats, or the admin's pages, as a tab of their own, for every admin.
     private func saveTab(_ key: String, _ on: Bool) async {

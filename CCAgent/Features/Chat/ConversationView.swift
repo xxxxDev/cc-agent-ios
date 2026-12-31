@@ -343,7 +343,7 @@ struct ConversationView: View {
                     if model.messages.isEmpty && model.detail != nil {
                         Text(L.t("說明你的目標、背景，或想釐清的問題。", "Describe your goal, context, or question.")).font(.system(size: 12)).foregroundStyle(DP.text2).padding(.top, 20)
                     }
-                    MessagePages(messages: model.messages, quotes: quotesKept.value("\(model.version)|\(model.agent?.avatar ?? "")|\(L.english)") { quoteMap },
+                    MessagePages(messages: model.messages, quotes: quotesKept.value("\(model.version)|\(model.agent?.avatar ?? "")|\(L.english)|\(app.agentAvatars ? "" : model.agent?.name ?? "-")") { quoteMap },
                                  look: rowLook, starts: pageStarts, arrivals: arrivals) { m, quote, look in row(m, quote: quote, look: look) }
                     ForEach(model.pending) { p in PendingBubble(pending: p, retry: { Task { await model.retry(app, p) } }, discard: { model.discard(p) }).padding(.top, 28) }
                     if model.hasNewer {
@@ -619,7 +619,7 @@ struct ConversationView: View {
     /// and copy and reply float under it; a tap anywhere closes them.
     private func openBubbleMenu(_ m: Message, quote: [QuoteItem]?, row: CGRect, bubble: CGRect) {
         let copy = MessageBubble(message: m, agentId: agentId, avatar: model.agent?.avatar, isAdmin: isAdmin, quote: quote,
-                                 onReply: {}, onPeerDraft: { _ in }, lifted: true)
+                                 onReply: {}, onPeerDraft: { _ in }, lifted: true, peerIcon: m.peer?["pairId"]?.string.flatMap { rowLook.icons[$0] })
         liftedId = m.id
         let close = { app.cover = nil; liftedId = nil }
         var buttons: [(String, String, () -> Void)] = []
@@ -729,13 +729,14 @@ struct ConversationView: View {
     private func senderName(_ m: Message) -> String {
         if let p = m.peer { return p["title"]?.string ?? p["machine"]?.string ?? "" }
         if m.role == "relay" { return m.relay?["peerName"]?.string ?? "" }
-        if m.role == "assistant" { return m.speaker?["label"]?.string ?? "Agent" }
+        if m.role == "assistant" { return m.speaker?["label"]?.string ?? model.agent?.name ?? "Agent" }
         if let c = m.card { return c.name }
         return ""
     }
 
     func quoteOf(_ m: Message) -> QuoteItem {
-        let avatar: String? = m.role == "assistant" ? (m.speaker?["avatar"]?.string ?? model.agent?.avatar ?? "") : nil
+        // Without the pictures it gives the agent's name, as it does for the others.
+        let avatar: String? = app.agentAvatars && m.role == "assistant" ? (m.speaker?["avatar"]?.string ?? model.agent?.avatar ?? "") : nil
         var text = Self.firstWords(m.text ?? "")
         if text.isEmpty { text = m.files.compactMap(\.name).joined(separator: ", ") }
         return QuoteItem(id: m.id, who: avatar == nil ? senderName(m) : "", avatar: avatar, text: text)
@@ -807,11 +808,12 @@ struct ConversationView: View {
     // MARK: navbar
 
     private var header: some View {
-        HStack(spacing: 6) {
-            Text(model.agent?.name ?? "Chat").font(.system(size: 17, weight: .semibold)).foregroundStyle(DP.text).lineLimit(1)
+        // The light before the name, with the pictures or without (.nav-presence).
+        HStack(spacing: 7) {
             if let a = model.agent {
                 Circle().fill(presenceColor(a)).frame(width: 9, height: 9).accessibilityLabel(a.presenceLabel)
             }
+            Text(model.agent?.name ?? "Chat").font(.system(size: 17, weight: .semibold)).foregroundStyle(DP.text).lineLimit(1)
         }
     }
 

@@ -598,6 +598,7 @@ struct AgentCard: View {
     var onRename: () -> Void = {}
     var onDelete: () -> Void = {}
     @Environment(\.inListColumn) private var column
+    @Environment(AppState.self) private var app
 
     var body: some View {
         HStack(spacing: 0) {
@@ -611,10 +612,14 @@ struct AgentCard: View {
                 .accessibilityLabel(L.t("選取", "Select") + " " + agent.name)
                 .accessibilityValue(chosen ? L.t("已選", "Selected") : "")
             }
-            AgentAvatar(agent: agent, size: 45)
-                .padding(.trailing, 16)
+            if app.agentAvatars {
+                AgentAvatar(agent: agent, size: 45)
+                    .padding(.trailing, 16)
+            }
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 4) {
+                    // Without the picture the light stands before the name, in 20 (.name-line).
+                    if !app.agentAvatars { NameLight(agent: agent).padding(.trailing, -4) }
                     if editMode && isAdmin {
                         Button(action: onRename) { Text(agent.name).lineLimit(1).foregroundStyle(DP.text) }.buttonStyle(.borderless)
                     } else {
@@ -630,6 +635,8 @@ struct AgentCard: View {
                 .padding(.trailing, !editMode && (busy || (agent.unread ?? 0) > 0) ? 21 : (!editMode ? -9.6 : isAdmin ? -12 : 0))
                 // f7 media list: 15 px text on a 21 px line, two lines.
                 PreviewText(text: preview, color: waiting != nil ? Color(hex: 0xFF9F0A) : DP.rowText, lines: column ? 1 : 2)
+                    // Under the name, not under its light.
+                    .padding(.leading, app.agentAvatars ? 0 : 20)
                     .accessibilityElement().accessibilityLabel(preview)
             }
             // The text takes the row up to 28 short of the card's padding (a Spacer here took a
@@ -720,6 +727,25 @@ struct PresenceLight: View {
             }
         }
         .accessibilityLabel(agent.presenceLabel)
+    }
+}
+
+/// The light before an agent's name in a list without pictures (.presence-dot.beside-name): the
+/// conversation's own 9 pt dot, or a 12 pt spinner; 20 wide either way, so the names line up.
+struct NameLight: View {
+    let agent: Agent
+    var body: some View {
+        Group {
+            if agent.thinking || agent.activity {
+                ProgressView().controlSize(.mini).tint(agent.activity ? DP.accentBlue : DP.green)
+                    .scaleEffect(0.8).frame(width: 12, height: 12)
+            } else {
+                Circle().fill(agent.connected == true ? DP.green : Color(hex: 0x8E8E93))
+                    .frame(width: 9, height: 9).padding(.leading, 2)
+            }
+        }
+        .frame(width: 20, alignment: .leading)
+        .accessibilityElement().accessibilityLabel(agent.presenceLabel)
     }
 }
 

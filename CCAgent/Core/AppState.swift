@@ -62,9 +62,15 @@ final class AppState {
     /// this device too, so the menu opens as it was left.
     var groupsTab = UserDefaults.standard.bool(forKey: "groupsTab") { didSet { UserDefaults.standard.set(groupsTab, forKey: "groupsTab") } }
     var adminTab = UserDefaults.standard.bool(forKey: "adminTab") { didSet { UserDefaults.standard.set(adminTab, forKey: "adminTab") } }
-    func takeTabs(groups: Bool?, admin: Bool?) {
+    /// Admin, Appearance, Agent pictures (agentPreferences.js). Off, the agents' and groups' lists,
+    /// Agent Profile's upload row and the chat rooms leave the pictures out. Kept on this device too,
+    /// so the list opens as it was left.
+    var agentAvatars = UserDefaults.standard.object(forKey: "agentAvatars") as? Bool ?? true { didSet { UserDefaults.standard.set(agentAvatars, forKey: "agentAvatars") } }
+    /// What the server's settings say of the look. One without the pictures' switch shows them.
+    func takeTabs(groups: Bool?, admin: Bool?, avatars: Bool?) {
         if let groups, groups != groupsTab { groupsTab = groups }
         if let admin, admin != adminTab { adminTab = admin }
+        if (avatars ?? true) != agentAvatars { agentAvatars = avatars ?? true }
     }
     var ownGroupsTab: Bool { user?.isAdmin == true && groupsTab }
     var ownAdminTab: Bool { user?.isAdmin == true && adminTab }

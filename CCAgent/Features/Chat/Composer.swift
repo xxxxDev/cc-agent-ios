@@ -359,10 +359,12 @@ struct Composer: View {
         return HStack(spacing: 8) {
             F7("arrowshape_turn_up_left", size: 16).foregroundStyle(blue)
             HStack(spacing: 0) {
-                Text(L.t("回覆：", "Replying to ")).fontWeight(.semibold).foregroundStyle(blue)
+                Text(L.t("回覆：", "Replying to ")).fontWeight(.semibold).foregroundStyle(blue).fixedSize()
                 if let a = q.avatar { AvatarView(path: a, size: 16, look: .cover(16 * 0.38)).padding(.trailing, 4) }
-                if !q.who.isEmpty { Text(q.who + " ").fontWeight(.semibold).foregroundStyle(DP.text) }
-                Text(q.text).foregroundStyle(DP.text2)
+                NameFirst(gap: 4) {
+                    Text(q.who).fontWeight(.semibold).foregroundStyle(DP.text)
+                    Text(q.text).foregroundStyle(DP.text2)
+                }
             }
             .font(.system(size: 14)).lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)

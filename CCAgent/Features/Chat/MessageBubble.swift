@@ -119,6 +119,11 @@ struct MessageBubble: View {
     @State private var armed = false
 
     private var sent: Bool { message.isSent }
+    /// The picture before a received bubble: an agent's, or another machine's agent's. Without one
+    /// (Admin, Appearance, Agent pictures off, or a message that has none) the bubble starts at the
+    /// list's edge.
+    private var pictured: Bool { app.agentAvatars && (message.role == "assistant" || (message.peer != nil && peerIcon != nil)) }
+    private var lead: CGFloat { pictured ? 36 : 7 }
     private var foldable: Bool { message.role == "relay" || message.speaker?["to"] != nil }
 
     var body: some View {
@@ -126,18 +131,17 @@ struct MessageBubble: View {
             if let n = message.speaker?["label"]?.string, !sent {
                 // A group's speaker (.message-name): 46 from bubble to bubble with it, as the PWA's
                 // (measured beside the home-screen PWA).
-                Text(n).font(.system(size: 12)).foregroundStyle(DP.text2).padding(.leading, 36 + 14)
+                Text(n).font(.system(size: 12)).foregroundStyle(DP.text2).padding(.leading, lead + 14)
                     .padding(.top, -2.7).padding(.bottom, -3)
             }
             HStack(alignment: .bottom, spacing: 7) {
                 // A sent message is at most 70 % of the row wide (Framework7 .message max-width).
                 if sent { Spacer(minLength: max(40, rowWidth * 0.3 - 39)) }
                 else {
-                    if message.role == "assistant" {
+                    if !pictured { Color.clear.frame(width: 0, height: 1) }
+                    else if message.role == "assistant" {
                         AvatarView(path: message.speaker?["avatar"]?.string ?? avatar, size: 29, look: .bare(29 * 0.38)).offset(y: 4)
-                    } else if message.peer != nil, let peerIcon {
-                        AvatarView(path: peerIcon, size: 29, look: .bare(29 * 0.38)).offset(y: 4)
-                    } else { Color.clear.frame(width: 29, height: 1) }
+                    } else { AvatarView(path: peerIcon, size: 29, look: .bare(29 * 0.38)).offset(y: 4) }
                 }
                 VStack(alignment: sent ? .trailing : .leading, spacing: 4) {
                     header
@@ -169,7 +173,7 @@ struct MessageBubble: View {
                 if !sent { Spacer(minLength: max(16, (rowWidth - 32) * 0.1 - 8)) }
             }
             // The time 2 higher, as the PWA's; the rows' spacing unchanged.
-            footer.padding(sent ? .trailing : .leading, sent ? 14 : 36 + 13).offset(y: -2)
+            footer.padding(sent ? .trailing : .leading, sent ? 14 : lead + 13).offset(y: -2)
         }
         // A sent bubble's body ends 6 before the list's edge, its tail in between.
         .padding(.leading, 16).padding(.trailing, sent ? 22 : 16)
@@ -362,6 +366,34 @@ struct BubbleShape: Shape {
     }
 }
 
+/// Who said it, then the words, in one line: the words give way before the name does, and a very
+/// long name takes at most three quarters (ReplyQuote.vue). No name, no gap.
+struct NameFirst: Layout {
+    var gap: CGFloat = 6
+    static func widths(name: CGFloat, words: CGFloat, gap: CGFloat, room: CGFloat?) -> (name: CGFloat, words: CGFloat) {
+        guard let room, name + gap + words > room else { return (name, words) }
+        let n = min(name, room * 0.75)
+        return (n, min(words, max(0, room - n - gap)))
+    }
+    private func measure(_ room: CGFloat?, _ v: Subviews) -> (n: CGSize, w: CGSize, gap: CGFloat) {
+        let n = v[0].sizeThatFits(.unspecified), w = v[1].sizeThatFits(.unspecified), g = n.width > 0 ? gap : 0
+        let s = Self.widths(name: n.width, words: w.width, gap: g, room: room)
+        return (CGSize(width: s.name, height: n.height), CGSize(width: s.words, height: w.height), g)
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let m = measure(proposal.width, subviews)
+        return CGSize(width: m.n.width + m.gap + m.w.width, height: max(m.n.height, m.w.height))
+    }
+    func placeSubviews(in b: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        // The width here is the one answered above, already shared out: the words end the line, and the
+        // name has what is before them. Sharing it out again took the three quarters twice.
+        let m = measure(b.width, subviews), full = subviews[0].sizeThatFits(.unspecified).width
+        let name = min(full, max(0, b.width - m.gap - m.w.width))
+        subviews[0].place(at: CGPoint(x: b.minX, y: b.midY), anchor: .leading, proposal: ProposedViewSize(width: name, height: m.n.height))
+        subviews[1].place(at: CGPoint(x: b.minX + name + m.gap, y: b.midY), anchor: .leading, proposal: ProposedViewSize(m.w))
+    }
+}
+
 /// The line over a reply (ReplyQuote.vue): hook, small picture or name, first words.
 struct ReplyQuoteLine: View {
     @Environment(AppState.self) private var app
@@ -379,9 +411,11 @@ struct ReplyQuoteLine: View {
                     HStack(spacing: 6) {
                         if !sent { Hook(sent: false) }
                         if let a = q.avatar { AvatarView(path: a, size: 16, look: .cover(16 * 0.38)) }
-                        if !q.who.isEmpty { Text(q.who).fontWeight(.semibold).foregroundStyle(DP.quoteName).lineLimit(1) }
                         // As wide as it may be once cut short, as a browser's.
-                        FitContent { Text(q.text).lineLimit(1) }.foregroundStyle(over == i ? DP.text : DP.text2)
+                        NameFirst {
+                            Text(q.who).fontWeight(.semibold).foregroundStyle(DP.quoteName).lineLimit(1)
+                            Text(q.text).lineLimit(1).foregroundStyle(over == i ? DP.text : DP.text2)
+                        }
                         if i == 0 && !expanded && items.count > 1 {
                             Button("+\(items.count - 1)") { expanded = true }
                                 .font(.system(size: 11)).padding(.horizontal, 7).frame(height: 18)

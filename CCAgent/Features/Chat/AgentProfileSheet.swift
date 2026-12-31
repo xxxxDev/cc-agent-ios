@@ -39,7 +39,7 @@ struct AgentProfileSheet: View {
                 VStack(spacing: 10) {
                     actionButtons
                     if isAdmin {
-                        pictureRow
+                        if app.agentAvatars { pictureRow }
                         adminFields
                     } else {
                         memberFields
