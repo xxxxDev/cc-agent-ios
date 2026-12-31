@@ -378,6 +378,8 @@ struct ConversationView: View {
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // Not at the end of a window read further up: the page after it would be skipped.
             .defaultScrollAnchor(model.hasNewer || model.growing ? nil : .bottom, for: .sizeChanges)
+            // The bar's bottom on screen, for a lifted bubble's copy buttons.
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { [box] in box.bar = $0 }
             .scrollDismissesKeyboard(.interactively)
             .tapDismissesKeyboard()
             .onScrollGeometryChange(for: Bool.self) { g in
@@ -626,7 +628,7 @@ struct ConversationView: View {
             buttons.append(("selection_pin_in_out", L.t("選取文字", "Select text"), { selecting = t }))
         }
         buttons.append(("arrowshape_turn_up_left", L.t("回覆", "Reply"), { replyTo = m }))
-        app.cover = AnyView(BubbleMenuLayer(row: row, bubble: bubble, sent: m.isSent, content: AnyView(copy), buttons: buttons, floor: box.top, close: close))
+        app.cover = AnyView(BubbleMenuLayer(row: row, bubble: bubble, sent: m.isSent, content: AnyView(copy.environment(\.liftedUnder, box.bar)), buttons: buttons, floor: box.top, close: close))
     }
 
     /// The typing bubble (conversationStatus.js awaitingReply / progressText, simplified):
@@ -1213,4 +1215,4 @@ extension UIResponder {
     @objc fileprivate func ccaReportFirst() { Typing.report(self) }
 }
 
-@MainActor final class BoxPlace { var top: CGFloat? }
+@MainActor final class BoxPlace { var top: CGFloat?; var bar: CGFloat = 0 }

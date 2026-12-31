@@ -54,10 +54,11 @@ enum TextPage {
         .text-md :is(ul,ol){margin:0 0 .7em;padding-left:1.35em}
         .text-md li{margin:.18em 0}.text-md li>p{margin:0}
         .text-md code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86em;padding:.14em .4em;border-radius:6px;background:color-mix(in srgb,currentColor 13%,transparent)}
-        .text-md .md-code{position:relative}
+        .text-md .md-code{display:grid;grid-template-columns:minmax(0,1fr)}
         .text-md pre{margin:0 0 .7em;padding:12px 44px 12px 14px;border-radius:10px;background:color-mix(in srgb,currentColor 8%,transparent);border:1px solid color-mix(in srgb,currentColor 12%,transparent);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}
+        .text-md .md-code>pre{grid-area:1/1;min-width:0;margin-bottom:.7em}
         .text-md pre code{padding:0;border-radius:0;background:none}
-        .text-md .md-copy{position:absolute;top:6px;right:6px;display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:color-mix(in srgb,currentColor 12%,transparent);color:inherit;opacity:.75;text-decoration:none;font:16px/1 F7;font-feature-settings:'liga';-webkit-user-select:none}
+        .text-md .md-copy{grid-area:1/1;justify-self:end;align-self:start;position:sticky;top:6px;margin:6px 6px 16.5px 0;display:flex;align-items:center;justify-content:center;width:30px;height:30px;border-radius:8px;background:color-mix(in srgb,currentColor 12%,transparent);color:inherit;opacity:.75;text-decoration:none;font:16px/1 F7;font-feature-settings:'liga';-webkit-user-select:none}
         .text-md blockquote{margin:0 0 .7em;padding:.1em 0 .1em .85em;border-left:3px solid color-mix(in srgb,currentColor 35%,transparent);color:color-mix(in srgb,currentColor 75%,transparent)}
         .text-md hr{height:1px;margin:1em 0;border:0;background:color-mix(in srgb,currentColor 22%,transparent)}
         .text-md a{color:inherit;text-decoration:underline;text-underline-offset:2px}

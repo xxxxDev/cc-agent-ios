@@ -509,9 +509,14 @@ private struct MDTableLayout: Layout {
     }
 }
 
-/// A code block (md-code): it wraps, and copies with the button in its corner.
+/// A bubble lifted over its page is in no scroll view: its copy buttons stand under the page's bar,
+/// whose bottom on screen this is, where they stood before.
+extension EnvironmentValues { @Entry var liftedUnder: CGFloat? = nil }
+
+/// A code block (md-code): it wraps, and copies with the button at its top right.
 private struct CodeBox: View {
     @Environment(AppState.self) private var app
+    @Environment(\.liftedUnder) private var liftedUnder
     let text: String
     let size: CGFloat
     let color: Color
@@ -526,19 +531,33 @@ private struct CodeBox: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 10).fill(color.opacity(0.08)))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(color.opacity(0.12), lineWidth: 1))
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    UIPasteboard.general.string = code
-                    app.say(L.t("已複製", "Copied"))
-                } label: {
-                    F7("doc_on_doc", size: 16).foregroundStyle(color)
-                        .frame(width: 30, height: 30)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.12)))
-                        .pointerOpacity(0.75, 1)
+            .overlay {
+                // The button stays in sight at the top while a long block is read past it, 6 below the
+                // bar, and stops 6 before the block's end (.md-copy, position: sticky).
+                GeometryReader { g in
+                    let last = max(0, g.size.height - 42), bar = liftedUnder
+                    copyButton
+                        .visualEffect { b, at in
+                            let y = bar.map { at.frame(in: .global).minY - $0 } ?? at.frame(in: .scrollView(axis: .vertical)).minY
+                            return b.offset(y: min(max(0, -y), last))
+                        }
+                        .frame(width: g.size.width, alignment: .trailing)
                 }
-                .buttonStyle(.plain).padding(6)
-                .accessibilityLabel(L.t("複製", "Copy"))
             }
+    }
+    private var copyButton: some View {
+        Button {
+            UIPasteboard.general.string = code
+            app.say(L.t("已複製", "Copied"))
+        } label: {
+            F7("doc_on_doc", size: 16).foregroundStyle(color)
+                .frame(width: 30, height: 30)
+                .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.12)))
+                .pointerOpacity(0.75, 1)
+        }
+        .buttonStyle(.plain).padding(6)
+        .accessibilityLabel(L.t("複製", "Copy"))
+        .accessibilityIdentifier("code.copy")
     }
 }
 
